@@ -1,0 +1,68 @@
+@import "tailwindcss";
+
+:root {
+  --cmdv-bg: #0b0b0c;
+  --cmdv-surface: #121214;
+  --cmdv-raised: #18181b;
+  --cmdv-hairline: rgba(255, 255, 255, 0.085);
+  --cmdv-ink: #f2f2f0;
+  --cmdv-dim: #7a7a80;
+  --cmdv-accent: #ff4f00;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background: var(--cmdv-bg);
+    color: var(--cmdv-ink);
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  }
+
+  .font-mono {
+    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+}
+
+/* Precision Teenage Engineering fader */
+.cmdv-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 2px;
+  background: rgba(255, 255, 255, 0.14);
+  outline: none;
+}
+
+.cmdv-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 18px;
+  border-radius: 2px;
+  background: #ff4f00;
+  border: 1px solid #0b0b0c;
+  cursor: pointer;
+  transition: transform 120ms ease;
+}
+
+.cmdv-slider::-webkit-slider-thumb:hover {
+  transform: scaleY(1.12);
+}
+
+.cmdv-slider::-moz-range-thumb {
+  width: 12px;
+  height: 18px;
+  border-radius: 2px;
+  background: #ff4f00;
+  border: 1px solid #0b0b0c;
+  cursor: pointer;
+}
+
+/* Custom slim scrollbar */
+.cmdv-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.14) transparent;
+}

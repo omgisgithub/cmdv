@@ -1,0 +1,43 @@
+{
+  "name": "@cmdv/web",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "concurrently -k -n web,api -c cyan,yellow \"vite --port 5174\" \"tsx watch server/index.ts\"",
+    "dev:web": "vite --port 5174",
+    "dev:api": "tsx watch server/index.ts",
+    "build": "tsc --noEmit && vite build",
+    "start": "tsx server/index.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "1.16.0",
+    "@hono/node-server": "1.19.12",
+    "@number-flow/react": "0.6.2",
+    "@openuidev/lang-core": "1.2.1",
+    "@openuidev/react-lang": "1.2.1",
+    "chrono-node": "2.10.3",
+    "hono": "4.13.23",
+    "motion": "14.14.0",
+    "react": "19.1.10",
+    "react-dom": "19.1.10",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "4.3.5",
+    "@testing-library/react": "16.3.3",
+    "@types/node": "26.6.11",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.1",
+    "concurrently": "9.2.1",
+    "jsdom": "31.0.1",
+    "tailwindcss": "4.3.5",
+    "tsx": "4.23.15",
+    "typescript": "7.0.2",
+    "vite": "8.4.1",
+    "vitest": "5.1.2"
+  }
+}
