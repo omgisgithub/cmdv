@@ -876,6 +876,40 @@ export const SecretComp = defineComponent({
   },
 })
 
+// ---- 18. Photo (Local vault image preview for dropped screenshots & receipts) -------------------
+export const PhotoComp = defineComponent({
+  name: 'Photo',
+  description: 'Displays a dropped or pasted screenshot/photo directly from local vault by clipId',
+  props: z.object({
+    clipId: z.string(),
+    caption: z.string().optional(),
+  }),
+  component: ({ props }) => {
+    const { clipIds } = useBenchRuntime()
+    const clip = vault.getClip(props.clipId)
+    const allowed = Boolean(clip?.imageDataUrl && clipIds.includes(props.clipId))
+    if (!allowed || !clip?.imageDataUrl) {
+      return <div className="rounded-[4px] border border-white/[0.07] bg-[#0B0B0D] p-4 font-mono text-[11px] text-[#525257]">image preview</div>
+    }
+    return (
+      <figure className="flex flex-col gap-1.5">
+        <div className="overflow-hidden rounded-[4px] border border-white/[0.08] bg-[#09090B]">
+          <img
+            src={clip.imageDataUrl}
+            alt={props.caption ?? clip.imageFileName ?? 'Dropped image'}
+            className="max-h-[240px] w-full object-contain"
+          />
+        </div>
+        {(props.caption || clip.imageFileName) && (
+          <figcaption className="font-mono text-[10.5px] text-[#7A7A80]">
+            {props.caption ?? clip.imageFileName}
+          </figcaption>
+        )}
+      </figure>
+    )
+  },
+})
+
 export const cmdvComponents = [
   BenchComp,
   StackComp,
@@ -894,4 +928,5 @@ export const cmdvComponents = [
   SliderComp,
   ButtonComp,
   SecretComp,
+  PhotoComp,
 ]

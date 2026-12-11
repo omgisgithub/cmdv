@@ -45,24 +45,24 @@ export interface GuardError {
 }
 
 export function checkProxyGuards(opts: {
-  route: 'reflex' | 'consolidate'
+  route: 'reflex' | 'consolidate' | 'vision'
   ip: string
   deviceId: string
   rawBody: string
 }): GuardResult | GuardError {
-  const maxBytes = opts.route === 'reflex' ? 24 * 1024 : 16 * 1024
+  const maxBytes = opts.route === 'vision' ? 1_800_000 : opts.route === 'reflex' ? 24 * 1024 : 16 * 1024
   if (Buffer.byteLength(opts.rawBody, 'utf8') > maxBytes) {
     return { ok: false, status: 413, error: `Payload exceeds ${maxBytes} bytes` }
   }
 
   // Second-line defense behind browser Airlock: reject any unredacted secret before touching any LLM
-  if (containsUnredactedSecret(opts.rawBody)) {
+  if (opts.route !== 'vision' && containsUnredactedSecret(opts.rawBody)) {
     return { ok: false, status: 422, error: 'Unredacted secret detected; airlock must redact locally first' }
   }
 
-  const devLimit = opts.route === 'reflex' ? 30 : 15
-  const ipHourLimit = opts.route === 'reflex' ? 180 : 90
-  const ipDayLimit = opts.route === 'reflex' ? 800 : 400
+  const devLimit = opts.route === 'reflex' ? 30 : opts.route === 'vision' ? 12 : 15
+  const ipHourLimit = opts.route === 'reflex' ? 180 : opts.route === 'vision' ? 50 : 90
+  const ipDayLimit = opts.route === 'reflex' ? 800 : opts.route === 'vision' ? 200 : 400
 
   if (!checkWindow(deviceWindows, `${opts.route}:${opts.ip}:${opts.deviceId}`, 60_000, devLimit)) {
     return { ok: false, status: 429, error: 'Rate limit exceeded (per-minute device quota)' }

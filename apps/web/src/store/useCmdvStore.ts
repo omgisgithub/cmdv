@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { requestConsolidation, requestReflexStream } from '@/brain/api'
+import { requestConsolidation, requestReflexStream, requestVisionAnalyze } from '@/brain/api'
 import { vault } from '@/core/airlock'
 import { buildBenchDigest, computeBenchesFingerprint, pairKeyOf } from '@/core/digest'
 import { applySingleBenchPatch, fuseBenches, splitStateByPrefix } from '@/core/merge'
@@ -15,6 +15,7 @@ import type {
   UndoEntry,
 } from '@/core/types'
 import { cmdvJsonSchema } from '@/lang/library'
+import { surface } from '@/surface'
 import type { ClipPayload } from '@/surface/types'
 
 /** Live $state kept outside React state so 1Hz timers never re-render the Tape. */
@@ -46,8 +47,9 @@ export function getBenchTouchedVars(benchId: BenchId): string[] {
   return Array.from(touchedVarsMap.get(benchId) ?? [])
 }
 
-function shouldCreateNewBench(active: BenchRecord | null, newClipKind: string, rawText: string, forceNew?: boolean): boolean {
+function shouldCreateNewBench(active: BenchRecord | null, newClipKind: string, rawText: string, forceNew?: boolean, source?: ClipPayload['source']): boolean {
   if (!active || forceNew) return true
+  if (source === 'voice') return false
   // Explicit follow-up clues patch the active bench:
   // 1. Standalone JWT pasted onto an Airlock bench
   if (active.digest.kind === 'airlock' && newClipKind === 'airlock' && !/\bcurl\b/i.test(rawText)) {
@@ -353,10 +355,122 @@ export function useCmdvStore() {
       clipSeqRef.current += 1
       const clipId: ClipId = `c${clipSeqRef.current}`
       const clip = parseClip(text, clipId, payload.html)
+      if (payload.image) {
+        clip.imageDataUrl = payload.image.dataUrl
+        clip.imageFileName = payload.image.fileName ?? 'screenshot.png'
+        clip.parsed.kind = 'photo'
+      }
       vault.putClip(clip)
 
+      // Dedicated Vision pipeline for pasted or dropped screenshots/photos
+      if (payload.image) {
+        seqRef.current += 1
+        const benchId: BenchId = `k${seqRef.current}`
+        const seed = buildSeedProgram(benchId, clip)
+        const seedMs = Math.max(0.5, Math.round((performance.now() - t0) * 10) / 10)
+        const newBench: BenchRecord = {
+          id: benchId,
+          index: seqRef.current,
+          clipIds: [clipId],
+          program: seed.program,
+          rev: 1,
+          origin: 'seed',
+          phase: 'streaming',
+          epoch: 0,
+          digest: seed.digest,
+          refined: false,
+          createdAt: Date.now(),
+          rawPreview: `Dropped image · ${clip.imageFileName}`,
+          spans: [],
+          lineOrigins: seed.lineOrigins,
+          changedStatements: Object.keys(seed.lineOrigins),
+          telemetry: {
+            seedMs,
+            paintMs: 16,
+            dataMs: null,
+            composedMs: null,
+            brain: 'seed',
+            statements: Object.keys(seed.lineOrigins).length,
+            added: Object.keys(seed.lineOrigins).length,
+            updated: 0,
+            kept: 0,
+            secretsSealed: 0,
+            secretsSent: 0,
+          },
+        }
+        setBenches((prev) => [...prev, newBench])
+        setFocusedId(benchId)
+
+        reflexAbortRef.current?.abort()
+        const ctrl = new AbortController()
+        reflexAbortRef.current = ctrl
+
+        void requestVisionAnalyze({
+          benchId,
+          clipId,
+          fileName: payload.image.fileName,
+          mediaType: payload.image.mediaType,
+          base64: payload.image.base64,
+          signal: ctrl.signal,
+        })
+          .then((res) => {
+            if (ctrl.signal.aborted) return
+            const target = benchesRef.current.find((b) => b.id === benchId)
+            if (!target) return
+            const namespaced = namespacePatch(res.patch, benchId, extractStatementNames(target.program))
+            const patched = applySingleBenchPatch(
+              target.program,
+              target.lineOrigins,
+              namespaced,
+              'reflex',
+              cmdvJsonSchema,
+            )
+            scheduleCommit(() => {
+              if (patched.ok) {
+                setBenches((prev) =>
+                  prev.map((b) =>
+                    b.id === benchId
+                      ? {
+                          ...b,
+                          program: patched.result.program,
+                          rev: b.rev + 1,
+                          origin: 'reflex',
+                          phase: 'settled',
+                          digest: {
+                            ...b.digest,
+                            gist: res.gist || b.digest.gist,
+                            keys: Array.from(new Set([...b.digest.keys, ...res.keys])),
+                            facts: res.facts.length > 0 ? res.facts : b.digest.facts,
+                          },
+                          lineOrigins: patched.result.lineOrigins,
+                          changedStatements: [...patched.result.added, ...patched.result.updated],
+                          telemetry: {
+                            ...b.telemetry,
+                            composedMs: res.latencyMs,
+                            brain: res.brain === 'local-fallback' ? 'seed' : 'haiku',
+                            statements: Object.keys(patched.result.lineOrigins).length,
+                            added: patched.result.added.length,
+                            updated: patched.result.updated.length,
+                            kept: patched.result.kept,
+                          },
+                        }
+                      : b,
+                  ),
+                )
+              } else {
+                setBenches((prev) => prev.map((b) => (b.id === benchId ? { ...b, phase: 'settled' } : b)))
+              }
+            })
+          })
+          .catch(() => {
+            if (ctrl.signal.aborted) return
+            setBenches((prev) => prev.map((b) => (b.id === benchId ? { ...b, phase: 'settled' } : b)))
+          })
+        return
+      }
+
       const active = benchesRef.current.find((b) => b.id === focusedIdRef.current && !b.archived) ?? null
-      const createNew = shouldCreateNewBench(active, clip.parsed.kind, text, payload.forceNew)
+      const createNew = shouldCreateNewBench(active, clip.parsed.kind, text, payload.forceNew, payload.source)
 
       // Trigger the 300ms raw-text entity-underline morph
       const flashId = `mf_${Date.now()}`
@@ -833,6 +947,45 @@ export function useCmdvStore() {
     touchedVarsMap.clear()
     vault.clear()
   }, [])
+
+  // Sync live ambient Focus Timer or Haiku Merge proposal back to native macOS Notch shell
+  useEffect(() => {
+    if (!surface.syncAmbient) return
+    const sync = () => {
+      if (proposal) {
+        surface.syncAmbient?.({
+          mode: 'merge',
+          label: 'MERGE',
+          sublabel: proposal.why,
+        })
+        return
+      }
+      for (const b of benchesRef.current) {
+        if (b.archived) continue
+        const st = liveStateMap.get(b.id)
+        if (!st) continue
+        const runningKey = Object.keys(st).find((k) => k.endsWith('_running') && st[k] === true)
+        if (runningKey) {
+          const prefix = runningKey.slice(0, -'_running'.length)
+          const sec = Number(st[`${prefix}_elapsed`] ?? 0)
+          const h = Math.floor(sec / 3600)
+          const m = Math.floor((sec % 3600) / 60)
+          const s = sec % 60
+          const pad = (n: number) => String(n).padStart(2, '0')
+          surface.syncAmbient?.({
+            mode: 'focus',
+            label: `${pad(h)}:${pad(m)}:${pad(s)}`,
+            sublabel: b.digest.gist,
+          })
+          return
+        }
+      }
+      surface.syncAmbient?.({ mode: 'idle', label: '' })
+    }
+    sync()
+    const id = window.setInterval(sync, 1000)
+    return () => window.clearInterval(id)
+  }, [proposal, benches])
 
   return {
     benches: benches.filter((b) => !b.archived),

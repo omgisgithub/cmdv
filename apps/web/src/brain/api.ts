@@ -130,6 +130,42 @@ export interface ConsolidateApiResponse {
   cacheReadTokens: number
 }
 
+export interface VisionApiResponse {
+  gist: string
+  keys: string[]
+  facts: Array<{ k: string; v: unknown; ref: string }>
+  patch: string
+  latencyMs: number
+  brain: 'haiku' | 'local-fallback'
+}
+
+export async function requestVisionAnalyze(opts: {
+  benchId: string
+  clipId: string
+  fileName?: string
+  mediaType: 'image/png' | 'image/jpeg' | 'image/webp'
+  base64: string
+  signal: AbortSignal
+}): Promise<VisionApiResponse> {
+  const res = await fetch('/api/vision', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Device-Id': getDeviceId(),
+    },
+    body: JSON.stringify({
+      benchId: opts.benchId,
+      clipId: opts.clipId,
+      fileName: opts.fileName,
+      mediaType: opts.mediaType,
+      base64: opts.base64,
+    }),
+    signal: opts.signal,
+  })
+  if (!res.ok) throw new Error(`Vision HTTP ${res.status}`)
+  return (await res.json()) as VisionApiResponse
+}
+
 export async function requestConsolidation(opts: {
   focus: string
   dismissed: string[]

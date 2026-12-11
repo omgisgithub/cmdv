@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
 import { prewarmApi } from '@/brain/api'
 import { SHOWCASES, type ShowcaseSpec } from '@/brain/showcases'
+import { isVoiceSupported, startVoiceCapture, type VoiceSession } from '@/brain/voice'
 import type { BenchRecord } from '@/core/types'
 import { useCmdvStore } from '@/store/useCmdvStore'
 import { surface } from '@/surface'
@@ -29,6 +30,62 @@ export function App() {
   const [metaHeld, setMetaHeld] = useState(false)
   const [vPressed, setVPressed] = useState(false)
   const [sourceOpen, setSourceOpen] = useState(false)
+  const [draggingOver, setDraggingOver] = useState(false)
+  const [voiceListening, setVoiceListening] = useState(false)
+  const [voiceInterim, setVoiceInterim] = useState('')
+  const voiceSessionRef = useRef<VoiceSession | null>(null)
+  const voiceAvailable = isVoiceSupported()
+
+  useEffect(() => {
+    let depth = 0
+    const onEnter = (e: DragEvent) => {
+      if (e.dataTransfer?.types?.includes('Files') || e.dataTransfer?.types?.includes('text/plain')) {
+        depth += 1
+        setDraggingOver(true)
+      }
+    }
+    const onLeave = () => {
+      depth = Math.max(0, depth - 1)
+      if (depth === 0) setDraggingOver(false)
+    }
+    const onDropDone = () => {
+      depth = 0
+      setDraggingOver(false)
+    }
+    window.addEventListener('dragenter', onEnter)
+    window.addEventListener('dragleave', onLeave)
+    window.addEventListener('drop', onDropDone)
+    return () => {
+      window.removeEventListener('dragenter', onEnter)
+      window.removeEventListener('dragleave', onLeave)
+      window.removeEventListener('drop', onDropDone)
+    }
+  }, [])
+
+  const toggleVoiceEdit = useCallback(() => {
+    if (voiceListening) {
+      voiceSessionRef.current?.stop()
+      voiceSessionRef.current = null
+      setVoiceListening(false)
+      setVoiceInterim('')
+      return
+    }
+    setVoiceListening(true)
+    setVoiceInterim('Listening for tweak…')
+    voiceSessionRef.current = startVoiceCapture({
+      onInterim: (t) => setVoiceInterim(t),
+      onFinal: (spoken) => {
+        setVoiceListening(false)
+        setVoiceInterim('')
+        store.handlePaste({ text: spoken, at: Date.now(), source: 'voice', forceNew: false })
+      },
+      onEnd: () => {
+        setVoiceListening(false)
+        setVoiceInterim('')
+        voiceSessionRef.current = null
+      },
+    })
+  }, [voiceListening, store.handlePaste])
 
   const activeBench =
     store.benches.find((b) => b.id === store.focusedId) ?? store.benches[store.benches.length - 1] ?? null
@@ -153,6 +210,24 @@ export function App() {
     <div className="min-h-dvh bg-[#0B0B0C] text-[#F2F2F0]">
       <MorphOverlay flash={store.morphFlash} />
 
+      <AnimatePresence>
+        {draggingOver && (
+          <motion.div
+            key="drop-halo"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.12 }}
+            className="pointer-events-none fixed inset-3 z-50 flex items-center justify-center rounded-[10px] border-2 border-dashed border-[#FF4F00] bg-[#0B0B0C]/80 backdrop-blur-xs"
+          >
+            <div className="flex flex-col items-center gap-1 font-mono">
+              <span className="text-[16px] font-semibold text-[#FF4F00]">DROP IMAGE OR TEXT</span>
+              <span className="text-[11px] text-[#A1A1AA]">Screenshot, receipt, CSV, or text → live OpenUI bench</span>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
       {store.benches.length === 0 ? (
         <EmptyKeycap metaHeld={metaHeld} vPressed={vPressed} onTriggerShowcase={(s) => triggerShowcase(s, true)} />
       ) : (
@@ -274,6 +349,21 @@ export function App() {
                       )}
                     </div>
                     <div className="flex shrink-0 items-center gap-2">
+                      {voiceAvailable && (
+                        <button
+                          type="button"
+                          onClick={toggleVoiceEdit}
+                          title="Speak a follow-up edit (e.g. 'bill in USD and 10% off')"
+                          className={[
+                            'cursor-pointer rounded-[3px] border px-2 py-0.5 text-[10px] font-medium uppercase transition-colors',
+                            voiceListening
+                              ? 'border-[#FF4F00] bg-[#FF4F00] text-[#0B0B0C]'
+                              : 'border-white/[0.12] bg-transparent text-[#A1A1AA] hover:border-[#FF4F00] hover:text-[#F2F2F0]',
+                          ].join(' ')}
+                        >
+                          {voiceListening ? `● ${voiceInterim.slice(0, 22)}` : 'MIC TWEAK'}
+                        </button>
+                      )}
                       {activeShowcase && (
                         <button
                           type="button"

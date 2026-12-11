@@ -23,6 +23,7 @@ Components (strict positional arguments):
 - Slider(label, $value, min, max, step?, unit?) -> numeric slider bound to $value
 - Button(label, action, tone?) -> tone: "primary" | "default" | "ghost"
 - Secret(ref, label?) -> airlock sealed credential tile
+- Photo(clipId, caption?) -> local vault image preview for dropped screenshots & receipts
 
 Built-in & Custom Functions:
 - @Count(arr), @Sum(arr), @Filter(rows, field, op, value), @Min(arr), @Max(arr), @Avg(arr)

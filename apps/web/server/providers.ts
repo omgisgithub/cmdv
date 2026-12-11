@@ -436,6 +436,114 @@ export function buildDeterministicConsolidation(req: ConsolidateRequestPayload):
   }
 }
 
+export interface VisionRequestPayload {
+  benchId: string
+  clipId: string
+  fileName?: string
+  mediaType: 'image/png' | 'image/jpeg' | 'image/webp'
+  base64: string
+}
+
+const VisionOutputSchema = z.object({
+  gist: z.string(),
+  keys: z.array(z.string()),
+  facts: z.array(z.object({ k: z.string(), v: z.string() })),
+  patch: z.string(),
+})
+
+export async function runVisionBrain(req: VisionRequestPayload): Promise<{
+  gist: string
+  keys: string[]
+  facts: Array<{ k: string; v: unknown; ref: string }>
+  patch: string
+  latencyMs: number
+  brain: 'haiku' | 'local-fallback'
+}> {
+  const started = performance.now()
+  const ns = req.benchId
+  const fileLabel = req.fileName ?? 'screenshot.png'
+  const client = getAnthropicClient()
+
+  if (!client || !canSpendProvider('haiku')) {
+    return {
+      gist: `Extracted · ${fileLabel}`,
+      keys: [`file:${fileLabel.toLowerCase()}`],
+      facts: [{ k: 'image.file', v: fileLabel, ref: `${ns}_photo` }],
+      patch: [
+        `${ns}_gist = Text(${JSON.stringify(`Captured ${fileLabel}`)}, "title")`,
+        `${ns}_note = Text("Local preview ready (connect ANTHROPIC_API_KEY for live Vision extraction)", "dim")`,
+      ].join('\n'),
+      latencyMs: Math.max(1, Math.round(performance.now() - started)),
+      brain: 'local-fallback',
+    }
+  }
+
+  const model = process.env.ANTHROPIC_MODEL?.trim() || 'claude-haiku-5-5'
+  try {
+    recordProviderCall('haiku')
+    const response = await client.messages.parse(
+      {
+        model,
+        max_tokens: 750,
+        thinking: { type: 'disabled' },
+        output_config: {
+          effort: 'medium',
+          format: zodOutputFormat(VisionOutputSchema),
+        },
+        system: [
+          {
+            type: 'text',
+            text: `${REFLEX_SYSTEM}\n\n## Vision Image Extraction Rules\nYou receive a dropped photo or screenshot (e.g., receipt, invoice, Slack message, error dialog, flight ticket, palette). Keep \`${ns}_photo = Tile([Photo("${req.clipId}", "${fileLabel}")], "image", 5)\` in \`${ns}_root = Bench([...])\` and generate rich interactive OpenUI Lang tiles (Stat for amounts/totals, Slider for tip/split, Checklist for action items, Clock for deadlines, Code for errors, Button with @CopyText for expense/reply summary) prefixed with \`${ns}_\`. Never write \`root =\`. Return JSON matching the schema.`,
+          },
+        ],
+        messages: [
+          {
+            role: 'user',
+            content: [
+              {
+                type: 'image',
+                source: {
+                  type: 'base64',
+                  media_type: req.mediaType,
+                  data: req.base64,
+                },
+              },
+              {
+                type: 'text',
+                text: `Extract structured facts from this image (benchId="${ns}", clipId="${req.clipId}", fileName="${fileLabel}") and emit OpenUI Lang statements prefixed with "${ns}_" to replace "${ns}_summary" and update "${ns}_root = Bench([${ns}_photo, ...])".`,
+              },
+            ],
+          },
+        ],
+      },
+      { timeout: 12_000, maxRetries: 0 },
+    )
+
+    const out = response.parsed_output
+    if (!out) throw new Error('Empty vision output')
+    return {
+      gist: out.gist.slice(0, 60),
+      keys: out.keys.slice(0, 8),
+      facts: out.facts.slice(0, 10).map((f) => ({ k: f.k, v: f.v, ref: `${ns}_summary` })),
+      patch: stripFences(out.patch),
+      latencyMs: Math.round(performance.now() - started),
+      brain: 'haiku',
+    }
+  } catch {
+    return {
+      gist: `Image · ${fileLabel}`,
+      keys: [`file:${fileLabel.toLowerCase()}`],
+      facts: [{ k: 'image.file', v: fileLabel, ref: `${ns}_photo` }],
+      patch: [
+        `${ns}_gist = Text(${JSON.stringify(fileLabel)}, "title")`,
+        `${ns}_note = Text("Could not extract text from image — kept visual preview", "dim")`,
+      ].join('\n'),
+      latencyMs: Math.round(performance.now() - started),
+      brain: 'local-fallback',
+    }
+  }
+}
+
 export async function runConsolidatorBrain(req: ConsolidateRequestPayload): Promise<{
   verdict: ConsolidationVerdict
   latencyMs: number

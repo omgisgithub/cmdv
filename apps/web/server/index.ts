@@ -10,8 +10,10 @@ import {
   getProviderCapabilities,
   runConsolidatorBrain,
   runReflexBrain,
+  runVisionBrain,
   type ConsolidateRequestPayload,
   type ReflexRequestPayload,
+  type VisionRequestPayload,
 } from './providers'
 import { fetchFxRate, fetchGitHubIssue } from './tools'
 
@@ -85,6 +87,25 @@ app.post('/api/reflex', async (c) => {
       data: JSON.stringify(result),
     })
   })
+})
+
+app.post('/api/vision', async (c) => {
+  const rawBody = await c.req.text()
+  const deviceId = c.req.header('x-device-id') || 'anon'
+  const guard = checkProxyGuards({ route: 'vision', ip: clientIp(c), deviceId, rawBody })
+  if (!guard.ok) return c.json({ error: guard.error }, guard.status)
+
+  let payload: VisionRequestPayload
+  try {
+    payload = JSON.parse(rawBody) as VisionRequestPayload
+  } catch {
+    return c.json({ error: 'Invalid JSON body' }, 400)
+  }
+  if (!payload.base64 || !payload.benchId || !payload.clipId) {
+    return c.json({ error: 'Missing image payload' }, 400)
+  }
+  const out = await runVisionBrain(payload)
+  return c.json(out)
 })
 
 app.post('/api/consolidate', async (c) => {

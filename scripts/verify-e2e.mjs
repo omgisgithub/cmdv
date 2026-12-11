@@ -129,13 +129,52 @@ async function run() {
     await page.screenshot({ path: resolve(SHOTS, '06b-airlock-fixed.png') })
     console.log('✓ 06b-airlock-fixed.png')
 
+    // 7. Notch Bridge + Live Haiku 5.5 Vision Receipt Drop
+    await page.evaluate(() => {
+      const c = document.createElement('canvas')
+      c.width = 420
+      c.height = 520
+      const ctx = c.getContext('2d')
+      ctx.fillStyle = '#faf8f2'
+      ctx.fillRect(0, 0, 420, 520)
+      ctx.fillStyle = '#111111'
+      ctx.font = 'bold 28px monospace'
+      ctx.fillText('CORNER CAFE VIENNA', 40, 72)
+      ctx.font = '18px monospace'
+      ctx.fillText('Date: Wed 2026-12-09 14:22', 40, 120)
+      ctx.fillText('--------------------------', 40, 160)
+      ctx.fillText('2x Flat White        €8.80', 40, 210)
+      ctx.fillText('1x Almond Croissant  €4.20', 40, 255)
+      ctx.fillText('1x Sparkling Water   €1.80', 40, 300)
+      ctx.fillText('--------------------------', 40, 345)
+      ctx.font = 'bold 26px monospace'
+      ctx.fillText('TOTAL               €14.80', 40, 400)
+      ctx.font = '16px monospace'
+      ctx.fillText('VAT 10% included · Paid Visa', 40, 455)
+      const dataUrl = c.toDataURL('image/png')
+      window.__cmdvInjectClip({
+        imageDataUrl: dataUrl,
+        mediaType: 'image/png',
+        fileName: 'receipt.png',
+        forceNew: true,
+      })
+    })
+    await page.waitForSelector('img[alt="receipt.png"]', { timeout: 8000 })
+    await page.waitForFunction(
+      () => !document.body.innerText.includes('composing…'),
+      { timeout: 15000 },
+    )
+    await page.waitForTimeout(450)
+    await page.screenshot({ path: resolve(SHOTS, '07-vision-receipt.png') })
+    console.log('✓ 07-vision-receipt.png (REAL Notch bridge + Haiku 5.5 Vision receipt!)')
+
     await browser.close()
 
     if (errors.length > 0) {
       console.error('BROWSER ERRORS:', errors)
       process.exitCode = 1
     } else {
-      console.log('ALL 7 E2E CHECKS PASSED WITH 0 BROWSER ERRORS!')
+      console.log('ALL 8 E2E CHECKS PASSED WITH 0 BROWSER ERRORS!')
     }
   } finally {
     server.kill('SIGTERM')

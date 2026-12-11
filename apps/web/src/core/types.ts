@@ -100,13 +100,15 @@ export interface ClipRecord {
   at: number
   raw: string
   html?: string
+  imageDataUrl?: string
+  imageFileName?: string
   redactedText: string
   parsed: ParsedClip
   secrets: Record<SecretRef, { kind: ParsedSecret['kind']; value: string; label: string }>
 }
 
 export interface EntityDigest {
-  kind: 'issue' | 'timesheet' | 'airlock' | 'cron' | 'palette' | 'log' | 'email' | 'text'
+  kind: 'issue' | 'timesheet' | 'airlock' | 'photo' | 'cron' | 'palette' | 'log' | 'email' | 'text'
   gist: string
   keys: string[]
   facts: Array<{ k: string; v: unknown; ref: string }>

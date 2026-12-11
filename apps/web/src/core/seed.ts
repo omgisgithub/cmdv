@@ -29,6 +29,33 @@ export function buildSeedProgram(benchId: BenchId, clip: ClipRecord): SeedOutput
   let gist = shortGist(p.redactedText, 'clipboard')
   let schema: EntityDigest['schema']
 
+  if (clip.imageDataUrl) {
+    const fileLabel = clip.imageFileName ?? 'screenshot.png'
+    lines.push(`${ns}_photo = Tile([Photo(${q(clip.id)}, ${q(fileLabel)})], "dropped image", 5)`)
+    lines.push(`${ns}_gist = Text(${q(`Reading ${fileLabel}…`)}, "title")`)
+    lines.push(`${ns}_note = Text("Haiku Vision extracting structured facts…", "dim")`)
+    lines.push(`${ns}_summary = Tile([${ns}_gist, ${ns}_note], "extracted", 7)`)
+    sections.push(`${ns}_photo`, `${ns}_summary`)
+    lines.push(`${ns}_root = Bench([${sections.join(', ')}])`)
+    lines.push(`root = Stack([${ns}_root])`)
+    const lineOrigins: Record<string, LineOrigin> = {}
+    for (const line of lines) {
+      const m = line.match(/^\s*(\$?[A-Za-z_]\w*)\s*=/)
+      if (m?.[1]) lineOrigins[m[1]] = 'seed'
+    }
+    return {
+      program: lines.join('\n'),
+      digest: {
+        kind: 'photo',
+        gist: `image · ${fileLabel}`,
+        keys: [`file:${fileLabel.toLowerCase()}`],
+        facts: [{ k: 'image.file', v: fileLabel, ref: `${ns}_photo` }],
+      },
+      lineOrigins,
+      sections,
+    }
+  }
+
   if (p.kind === 'airlock' && p.secrets.length > 0) {
     const primary = p.secrets[0]
     const isJwt = primary.kind === 'jwt'
