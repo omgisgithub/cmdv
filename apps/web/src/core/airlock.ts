@@ -1,5 +1,9 @@
 import type { ClipId, ClipRecord, ParsedSecret, SecretRef } from './types'
+import { collectSecretHits, maskForModel, maskPasteForModel, maskProgramForModel, MODEL_MASK } from './secrets/detect'
+import { looksMachineMadeLoose } from './secrets/cred-context'
 
+// The six shapes this file has always known. Detection proper lives in ./secrets (generated from cmdv-engine);
+// these stay as a second pass over what it leaves, and as the cheap first test of the outbound check.
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}\b/g
 const SECRET_PATTERNS: Array<{ kind: ParsedSecret['kind']; label: string; re: RegExp }> = [
   { kind: 'pem', label: 'Private key (PEM)', re: /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g },
@@ -175,7 +179,7 @@ export interface RedactOutput {
 }
 
 export function airlockRedact(raw: string, clipId: ClipId): RedactOutput {
-  let redacted = raw
+  let redacted = ''
   const secrets: ParsedSecret[] = []
   const vaultMap: Record<SecretRef, { kind: ParsedSecret['kind']; value: string; label: string }> = {}
   const seenValues = new Map<string, SecretRef>()
@@ -204,6 +208,19 @@ export function airlockRedact(raw: string, clipId: ClipId): RedactOutput {
     return ref
   }
 
+  // 1. Everything the detection engine recognises, by position: vendor tokens, passwords in URLs, in config files
+  //    and in sentences, keys next to their label. Hits come sorted and do not overlap.
+  let cursor = 0
+  for (const hit of collectSecretHits(raw, new Date())) {
+    if (hit.start < cursor) continue
+    const ref = registerSecret(hit.value, hit.kind, hit.label)
+    redacted += `${raw.slice(cursor, hit.start)}⟦${ref}:${hit.kind}⟧`
+    cursor = hit.end
+  }
+  redacted += raw.slice(cursor)
+
+  // 2. The shapes this file has always known, over what is left.
+  JWT_RE.lastIndex = 0
   redacted = redacted.replace(JWT_RE, (match) => {
     const ref = registerSecret(match, 'jwt', 'JWT token')
     return `⟦${ref}:jwt⟧`
@@ -217,11 +234,81 @@ export function airlockRedact(raw: string, clipId: ClipId): RedactOutput {
     })
   }
 
+  // 3. A paste that is one made-up string and nothing else: a password copied from a password manager has no
+  //    label next to it, and is the thing most worth keeping in the browser.
+  const lone = redacted.trim()
+  if (!secrets.length && isLonePassword(lone)) {
+    const at = redacted.indexOf(lone)
+    const ref = registerSecret(lone, 'token', 'Password')
+    redacted = `${redacted.slice(0, at)}⟦${ref}:token⟧${redacted.slice(at + lone.length)}`
+  }
+
   return { redactedText: redacted, secrets, vaultMap }
 }
 
 /**
- * Quick server/client safety check confirming no unredacted secret pattern appears in outbound text.
+ * One string with no spaces that reads as made up: letters and digits with a symbol a word would not have
+ * ("Xk29!fjq0Lz", "Gast-2026!"), or letters and digits too choppy to be words ("q8XvT2mL0pRz").
+ * Links, paths, addresses, numbers, dates, ids, colours, assignments and formulas are not passwords.
+ */
+export function isLonePassword(v: string): boolean {
+  // A password someone types or shares is short. A longer string is a machine token, which the rules above catch.
+  if (v.length < 8 || v.length > 64 || /\s/.test(v)) return false
+  // Code and data written on one line: a JSON record, a list, a tag, a call, quoted strings.
+  if (/^[{[<]/.test(v) && /[}\]>]$/.test(v)) return false
+  if (/"[^"]*"\s*:|<\/?[a-z][\w-]*[\s>/]|=>|::|;$/i.test(v) || (v.match(/["'`]/g) ?? []).length >= 2) return false
+  if (/^[\p{L}_$][\w$.]*\(.*\)$/u.test(v)) return false // a call: Math.max(1,2)
+  if (/^[\w.@-]+(?:>=|<=|==|!=|~=|>|<)v?\d/.test(v)) return false // a version range: node>=18
+  if (/^(?:(?:cmd|command|ctrl|control|shift|alt|option|opt|meta|win|super|fn)\+)+[\w-]+$/i.test(v)) return false // a shortcut
+  if (/\?[\w-]+=/.test(v) || /^www\./i.test(v)) return false // an address with its query
+  if (v.includes('://') || v.includes('/') || v.includes('\\') || /^[@~#$]/.test(v)) return false
+  if (/@[\p{L}\p{N}-]+\.[\p{L}]{2,}/u.test(v)) return false // e-mail
+  if (/^[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+$/u.test(v) && /\.[a-z]{2,}$/i.test(v)) return false // domain, file name
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v)) return false // uuid
+  if (/^[0-9a-f]+$/i.test(v)) return false // a hash or an id
+  if (/^[A-Za-z_][\w.-]*\s*[:=]/.test(v)) return false // NAME=value, key:value
+  if (/[()]/.test(v) && /[=+*^]/.test(v)) return false // a formula
+  if (/[⟦⟧]/.test(v)) return false
+  const letters = /\p{L}/u.test(v)
+  const digits = (v.match(/\d/g) ?? []).length
+  if (!letters || digits === 0) return false
+  const odd = /[^\p{L}\p{N}\-._:,]/u.test(v.replace(/#\d+/g, ''))
+  if (odd) return true
+  if (/\p{Ll}/u.test(v) && /\p{Lu}/u.test(v) && digits >= 2 && looksMachineMadeLoose(v)) return true
+  return v.length >= 16 && digits >= 3 && looksMachineMadeLoose(v)
+}
+
+const PROGRAM_LITERAL_RE = /"((?:[^"\\]|\\.)*)"/g
+
+/**
+ * The texts inside a request body. A body is JSON: its strings are judged one by one, with their real line breaks.
+ * Of an OpenUI program only the string literals are text; `ns_key = SecretChip(…)` is a statement of ours,
+ * not an assignment of a key.
+ */
+function textsOf(text: string): string[] {
+  const t = text.trimStart()
+  if (!t.startsWith('{') && !t.startsWith('[')) return [text]
+  try {
+    const out: string[] = []
+    const walk = (v: unknown, key: string): void => {
+      if (typeof v === 'string') {
+        if (v.length < 6) return
+        if (/program$|^patch$/i.test(key)) {
+          for (const m of v.matchAll(PROGRAM_LITERAL_RE)) if (m[1].length >= 6) out.push(m[1].replace(/\\n/g, '\n').replace(/\\"/g, '"'))
+        } else out.push(v)
+      } else if (Array.isArray(v)) v.forEach((x) => walk(x, key))
+      else if (v && typeof v === 'object') for (const [k, x] of Object.entries(v)) walk(x, k)
+    }
+    walk(JSON.parse(text), '')
+    return out
+  } catch {
+    return [text]
+  }
+}
+
+/**
+ * Server/client safety check confirming no unredacted secret appears in outbound text: the same detection that
+ * seals a paste, run on what is about to leave. Sealed placeholders (⟦s1:token⟧) and masked strings (⟦masked⟧) pass.
  */
 export function containsUnredactedSecret(text: string): boolean {
   JWT_RE.lastIndex = 0
@@ -230,5 +317,49 @@ export function containsUnredactedSecret(text: string): boolean {
     pat.re.lastIndex = 0
     if (pat.re.test(text)) return true
   }
-  return false
+  const now = new Date()
+  return textsOf(text).some((piece) => collectSecretHits(piece, now).length > 0)
+}
+
+/** What stands in for a hidden string in the copy of a text that goes to a model. */
+export const MASK = MODEL_MASK
+
+/**
+ * The last net, for text that is about to be sent to a model. Sealing hides what the rules recognise; this also
+ * hides what they did not: every string next to a credential word, and every string that looks machine-made.
+ * It is for the outbound copy only. On screen and in the vault the paste stays as it is.
+ */
+export function maskTextForModel(text: string): string {
+  return maskForModel(maskPasteForModel(text))
+}
+
+/** The same for an OpenUI program: only inside its string literals, so statement names stay whole. */
+export function maskProgramTextForModel(program: string): string {
+  return maskForModel(maskProgramForModel(program))
+}
+
+/** Compiles the detection rules ahead of the first paste, so that paste is not the one that pays for it. */
+export function warmAirlock(): void {
+  // Ordinary pastes of each kind, with placeholders where a secret would be. Two passes: the first compiles the
+  // rules, the second lets the engine's optimiser see them run.
+  const samples = [
+    'Rotate the deploy token for acme/api#412 by Friday 17:00, ~2h. password: ⟦s0:token⟧',
+    'postgres://app:⟦s0:token⟧@db.internal:5432/main\nAuthorization: Bearer ⟦s0:jwt⟧\nAPI_KEY=⟦s0:api_key⟧',
+    'Notes from standup\n- Dana: ship the export by Wednesday\n- Lee: the wifi password changed, ask at the desk',
+    'curl -X POST https://api.example.com/v1/orders -H "Content-Type: application/json" --data \'{"sku":"A-12"}\'',
+    'TypeError: Cannot read properties of undefined (reading "id")\n    at getUser (src/users.ts:42:17)\n    at main (src/index.ts:9:3)',
+  ]
+  for (let pass = 0; pass < 2; pass += 1) {
+    for (const sample of samples) {
+      collectSecretHits(sample, new Date())
+      maskTextForModel(sample)
+    }
+  }
+}
+
+// In the browser the rules are compiled while the page is idle, before the first paste.
+if (typeof window !== 'undefined') {
+  const idle: (fn: () => void) => unknown =
+    typeof window.requestIdleCallback === 'function' ? (fn) => window.requestIdleCallback(fn) : (fn) => window.setTimeout(fn, 200)
+  idle(() => warmAirlock())
 }

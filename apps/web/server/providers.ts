@@ -1,19 +1,43 @@
 import Anthropic from '@anthropic-ai/sdk'
 import { zodOutputFormat } from '@anthropic-ai/sdk/helpers/zod'
 import { z } from 'zod/v4'
+import { containsUnredactedSecret } from '../src/core/airlock'
 import { canSpendProvider, recordProviderCall } from './guard'
 import { CONSOLIDATOR_SYSTEM, REFLEX_SYSTEM } from './prompts'
-import type { BenchDigest, ConsolidationVerdict, ParsedClip } from '../src/core/types'
+import { parseReading, READER_SYSTEM, readerUserContent } from './reader'
+import { fetchGitHubIssue, type GitHubIssueData } from './tools'
+import type { Reading } from '../src/core/reading'
+import { dueLine, workLines } from '../src/core/seed'
+import type { ConsolidationVerdict, ParsedClip } from '../src/core/types'
+import { fitsTimer } from '../src/core/when'
+import { buildDeterministicConsolidation, type ConsolidateRequestPayload } from '../src/core/consolidate'
 
 export type BrainId = 'cerebras' | 'groq' | 'haiku' | 'local-fallback'
 
-// Circuit breaker for Cerebras (3 failures in 60s -> skip for 2m)
+// Circuit breaker for Cerebras (3 failures in 60s -> skip for 2m). Only the provider failing counts:
+// an HTTP error, a timeout, a dropped stream. A model that answers "nothing to change" has answered.
 let cerebrasFailTimes: number[] = []
 let cerebrasSkipUntil = 0
+
+/** A provider that answered, but with nothing usable for this question: not a reason to stop asking it. */
+class UnusableAnswer extends Error {}
+
+/** For tests: forget the failures counted so far. */
+export function resetProviderBreaker() {
+  cerebrasFailTimes = []
+  cerebrasSkipUntil = 0
+}
+
+/** For tests and the health check: whether the fast model is being skipped right now. */
+export function fastModelSkipped(): boolean {
+  return Date.now() < cerebrasSkipUntil
+}
 
 function recordCerebrasFailure() {
   const now = Date.now()
   cerebrasFailTimes = cerebrasFailTimes.filter((t) => now - t < 60_000)
+  // Two questions asked at the same moment that fail together are one slow moment, not two.
+  if (cerebrasFailTimes.some((t) => now - t < 1500)) return
   cerebrasFailTimes.push(now)
   if (cerebrasFailTimes.length >= 3) {
     cerebrasSkipUntil = now + 120_000
@@ -45,6 +69,9 @@ export interface ReflexRequestPayload {
   redactedText: string
   currentProgram: string
   parsed: Partial<ParsedClip>
+  /** The clock and the time zone of the browser that pasted, for a model that reads "today" and "tonight". */
+  now?: string
+  tz?: string
 }
 
 function stripFences(raw: string): string {
@@ -63,26 +90,37 @@ async function callOpenAICompatible(opts: {
   model: string
   userContent: string
   timeoutMs: number
+  reasoningEffort?: 'low' | 'medium' | 'high'
   onChunk: (text: string) => void
-}): Promise<string> {
+  /** The instructions; the OpenUI Lang composer when not given. */
+  system?: string
+  /** Return the answer as written, for an answer that is not OpenUI Lang. */
+  raw?: boolean
+  /** Swapped in for tests. */
+  fetchImpl?: typeof fetch
+}): Promise<{ text: string; finish: string }> {
   const ctrl = new AbortController()
   const timer = setTimeout(() => ctrl.abort(), opts.timeoutMs)
   try {
-    const res = await fetch(opts.url, {
+    const body: Record<string, unknown> = {
+      model: opts.model,
+      max_completion_tokens: opts.reasoningEffort ? 1400 : 700,
+      stream: true,
+      messages: [
+        { role: 'system', content: opts.system ?? REFLEX_SYSTEM },
+        { role: 'user', content: opts.userContent },
+      ],
+    }
+    if (opts.reasoningEffort) {
+      body.reasoning_effort = opts.reasoningEffort
+    }
+    const res = await (opts.fetchImpl ?? fetch)(opts.url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${opts.apiKey}`,
       },
-      body: JSON.stringify({
-        model: opts.model,
-        max_completion_tokens: 600,
-        stream: true,
-        messages: [
-          { role: 'system', content: REFLEX_SYSTEM },
-          { role: 'user', content: opts.userContent },
-        ],
-      }),
+      body: JSON.stringify(body),
       signal: ctrl.signal,
     })
 
@@ -94,6 +132,7 @@ async function callOpenAICompatible(opts: {
     const decoder = new TextDecoder()
     let buf = ''
     let full = ''
+    let finish = ''
     let gotFirstByte = false
 
     while (true) {
@@ -113,19 +152,21 @@ async function callOpenAICompatible(opts: {
         if (payload === '[DONE]') continue
         try {
           const parsed = JSON.parse(payload) as {
-            choices?: Array<{ delta?: { content?: string } }>
+            choices?: Array<{ delta?: { content?: string }; finish_reason?: string | null }>
           }
           const delta = parsed.choices?.[0]?.delta?.content
           if (delta) {
             full += delta
             opts.onChunk(delta)
           }
+          const why = parsed.choices?.[0]?.finish_reason
+          if (why) finish = why
         } catch {
           // ignore partial SSE line
         }
       }
     }
-    return stripFences(full)
+    return { text: opts.raw ? full : stripFences(full), finish }
   } finally {
     clearTimeout(timer)
   }
@@ -134,6 +175,8 @@ async function callOpenAICompatible(opts: {
 async function callHaikuReflexStream(
   userContent: string,
   onChunk: (text: string) => void,
+  system: string = REFLEX_SYSTEM,
+  raw = false,
 ): Promise<string> {
   const client = getAnthropicClient()
   if (!client) throw new Error('ANTHROPIC_API_KEY not configured')
@@ -147,7 +190,7 @@ async function callHaikuReflexStream(
       system: [
         {
           type: 'text',
-          text: REFLEX_SYSTEM,
+          text: system,
           cache_control: { type: 'ephemeral', ttl: '1h' },
         },
       ],
@@ -163,48 +206,109 @@ async function callHaikuReflexStream(
       onChunk(event.delta.text)
     }
   }
-  return stripFences(full)
+  return raw ? full : stripFences(full)
+}
+
+function clipWords(text: string, max: number): string {
+  const clean = text.replace(/[`*_]/g, '').replace(/\s+/g, ' ').trim()
+  if (clean.length <= max) return clean
+  const cut = clean.slice(0, max - 1)
+  return `${cut.slice(0, Math.max(cut.lastIndexOf(' '), max - 14)).trimEnd()}…`
+}
+
+/** "The action fires" -> "the action fires"; a name such as RadioGroup or API keeps its capitals. */
+function lowerFirst(text: string): string {
+  return /^[A-Z][a-z]+\b/.test(text) ? text.charAt(0).toLowerCase() + text.slice(1) : text
+}
+
+function lineId(line: string): string | null {
+  return line.match(/^\s*(\$?[A-Za-z_]\w*)\s*=/)?.[1] ?? null
+}
+
+/** The issue a paste is about: the one it names, or a bare "#184" read against the repo the bench already has. */
+function issueRefOf(req: ReflexRequestPayload): { repo: string; number: number } | null {
+  const named = req.parsed.issues?.[0]
+  if (named) return { repo: `${named.owner}/${named.repo}`, number: named.number }
+  if (req.mode !== 'patch') return null
+  const repo = req.currentProgram.match(/Query\("github_issue",\s*\{repo:\s*"([^"]+)"/)?.[1]
+  const bare = req.redactedText.match(/(?:^|[\s(])#(\d{1,6})\b/)?.[1]
+  return repo && bare ? { repo, number: Number(bare) } : null
+}
+
+/** A long title says the bug before its first colon; the detail after it is in the issue. */
+function issueHeadline(title: string): string {
+  return title.length > 44 ? title.split(/:\s|\s[-–—]\s/)[0] : title
 }
 
 /**
- * Deterministic reflex fallback when zero API keys are configured (or both cloud providers fail).
+ * Steps for a task, taken from what its issue says: how to reproduce it, where the code is,
+ * what should happen instead. Used when no model is available, and as the plan a model's answer must beat.
  */
-export function buildDeterministicReflexFallback(req: ReflexRequestPayload): string {
+export function planFromIssue(issue: Pick<GitHubIssueData, 'number' | 'title' | 'body'>): string[] {
+  const n = issue.number
+  const body = issue.body ?? ''
+  const steps: string[] = []
+  const headline = issueHeadline(issue.title)
+  steps.push(/\b(?:repro|to reproduce|steps to reproduce)\b/i.test(body) ? `Follow the repro steps in #${n}` : `Reproduce #${n}: ${clipWords(headline, 44)}`)
+  const file = body.match(/(?:[\w.@-]+\/)+[\w.-]+\.(?:tsx?|jsx?|mjs|py|go|rs|rb|java|kt|swift|css|scss|vue|svelte|cpp|c|h)\b/)?.[0]
+  if (file) steps.push(`Start in ${file.split('/').slice(-2).join('/')}`)
+  const expected = body.match(/expected(?:\s+behaviou?r)?\**\s*:?\**\s*(?:\n\s*)*(?:[-*]\s*)?([^\n]{8,200})/i)?.[1]
+  // The first sentence of what the issue expects is the goal of the fix.
+  const goal = expected?.split(/\.\s+(?=[A-Z"'`(])/)[0].replace(/[.\s]+$/, '')
+  steps.push(goal ? `Fix it so that ${clipWords(lowerFirst(goal), 62)}` : 'Fix it and cover the edge cases')
+  steps.push(/\btests?\b/i.test(body) ? 'Add the test the issue asks for' : 'Add a test for this case')
+  steps.push(`Open a PR that closes #${n}`)
+  return steps
+}
+
+/**
+ * The same change a model would write, worked out by rule. It is the answer when no model is configured
+ * or every provider fails, and it is the floor under the model's answer.
+ */
+export function buildDeterministicReflexFallback(req: ReflexRequestPayload, issue: GitHubIssueData | null = null): string {
   const ns = req.benchId
   const text = req.redactedText
   const lower = text.toLowerCase()
+  const grounded = issue && issue.found && (issue.body ?? '').trim().length > 0 ? issue : null
 
-  // Follow-up #2 on Slack ask (adds second issue / shifts deadline / updates budget)
+  // Follow-up on a task (adds a second issue, moves the deadline, changes the budget)
   if (req.mode === 'patch' && req.currentProgram.includes(`${ns}_issue = Query("github_issue"`)) {
     const out: string[] = []
-    const newIssues = req.parsed.issues ?? []
-    const bareMatch = text.match(/#(\d{1,6})/)
-    const repoMatch = req.currentProgram.match(/repo:\s*"([^"]+)"/)
-    const repo = newIssues[0] ? `${newIssues[0].owner}/${newIssues[0].repo}` : (repoMatch?.[1] ?? 'acme/checkout')
-    const secondNum = newIssues[0]?.number ?? (bareMatch ? Number(bareMatch[1]) : null)
+    const ref = issueRefOf(req)
 
-    if (secondNum && !req.currentProgram.includes(`number: ${secondNum}`)) {
+    if (ref && !req.currentProgram.includes(`number: ${ref.number}`)) {
       out.push(
-        `${ns}_issue2 = Query("github_issue", {repo: ${JSON.stringify(repo)}, number: ${secondNum}}, {title: ${JSON.stringify(`#${secondNum}`)}, state: "open", labels: [], url: ${JSON.stringify(`https://github.com/${repo}/issues/${secondNum}`)}}, 120)`,
+        `${ns}_issue2 = Query("github_issue", {repo: ${JSON.stringify(ref.repo)}, number: ${ref.number}}, {title: ${JSON.stringify(`#${ref.number}`)}, state: "open", labels: [], url: ${JSON.stringify(`https://github.com/${ref.repo}/issues/${ref.number}`)}}, 120)`,
       )
       out.push(
-        `${ns}_head = Tile([${ns}_gist, Source("issue", ${ns}_issue.title, ${ns}_issue.labels, ${ns}_issue.url), Source("issue", ${ns}_issue2.title, ${ns}_issue2.labels, ${ns}_issue2.url), ${ns}_note], ${JSON.stringify(`${repo} · + #${secondNum}`)}, 8)`,
+        `${ns}_head = Tile([${ns}_gist, Source("issue", ${ns}_issue.title, ${ns}_issue.labels, ${ns}_issue.url), Source("issue", ${ns}_issue2.title, ${ns}_issue2.labels, ${ns}_issue2.url), ${ns}_note], "Issues", 4)`,
       )
+      // The plan grows by the second issue; the steps already there, and their ticks, stay.
+      const planned = req.currentProgram.match(new RegExp(`^${ns}_plan = Tile\\(\\[Checklist\\((\\[.*?\\]), \\$${ns}_done\\)\\]`, 'm'))?.[1]
+      if (planned) {
+        try {
+          const items = JSON.parse(planned) as string[]
+          const extra = grounded ? `Also fix #${ref.number}: ${clipWords(issueHeadline(grounded.title), 44)}` : `Also fix #${ref.number} in the same PR`
+          if (!items.some((it) => it.includes(`#${ref.number}`))) {
+            const at = items.findIndex((it) => /\bPR\b|pull request/i.test(it))
+            const next = at >= 0 ? [...items.slice(0, at), extra, ...items.slice(at)] : [...items, extra]
+            out.push(`${ns}_plan = Tile([Checklist(${JSON.stringify(next.slice(0, 7))}, $${ns}_done)], "Plan", 4)`)
+          }
+        } catch {
+          // the plan is left as it is
+        }
+      }
     }
     const deadline = req.parsed.deadlines?.[0]
-    if (deadline) {
-      out.push(`${ns}_due = Tile([Clock(${JSON.stringify(deadline.iso)}, ${JSON.stringify(deadline.label)})], "due", 4)`)
-    }
     const budget = req.parsed.budgets?.[0]
-    if (budget) {
-      out.push(`${ns}_budget = ${budget.hours}`)
-      out.push(`${ns}_meter = Meter($${ns}_elapsed / 3600, ${ns}_budget, ${JSON.stringify(`of ${budget.label}`)}, "h")`)
-      out.push(`${ns}_work = Tile([Timer(${budget.seconds}, $${ns}_elapsed, $${ns}_running, $${ns}_t0), ${ns}_meter], "budget", 4)`)
-    }
+    const timed = budget && fitsTimer(budget) ? budget : undefined
+    // The clock is told how long the work takes, so it can say when that no longer fits.
+    if (deadline) out.push(dueLine(ns, deadline, timed))
+    if (timed) out.push(...workLines(ns, timed))
     if (out.length > 0) return out.join('\n')
   }
 
-  // Follow-up #2 on Timesheet (USD + discount %)
+  // Follow-up on a timesheet (USD, a discount)
   if (req.mode === 'patch' && req.currentProgram.includes(`${ns}_dials = Tile([Slider("Rate"`)) {
     const discMatch = text.match(/(\d{1,2})\s*%/)
     const discount = discMatch ? Number(discMatch[1]) : 10
@@ -214,148 +318,408 @@ export function buildDeterministicReflexFallback(req: ReflexRequestPayload): str
       out.push(`${ns}_fx = Query("fx", {from: "EUR", to: "USD"}, {rate: 1.08}, 300)`)
     }
     out.push(
-      `${ns}_dials = Tile([Slider("Rate", $${ns}_rate, 40, 180, 5, "€/h"), Slider("VAT", $${ns}_vat, 0, 25, 1, "%"), Slider("Discount", $${ns}_discount, 0, 30, 1, "%")], "dials", 5)`,
+      `${ns}_dials = Tile([Slider("Rate", $${ns}_rate, 40, 180, 5, "€/h"), Slider("VAT", $${ns}_vat, 0, 25, 1, "%"), Slider("Discount", $${ns}_discount, 0, 30, 1, "%")], "Rate, VAT and discount", 4)`,
     )
     if (wantUsd) {
       out.push(
-        `${ns}_total = Tile([Stat("Invoice", @Round2(${ns}_hours * $${ns}_rate * (1 - $${ns}_discount / 100) * (1 + $${ns}_vat / 100) * ${ns}_fx.rate), "$"), Text("EUR→USD " + ${ns}_fx.rate + " · " + $${ns}_discount + "% off", "dim")], "total", 5)`,
+        `${ns}_total = Tile([Stat("Invoice", @Round2(${ns}_hours * $${ns}_rate * (1 - $${ns}_discount / 100) * (1 + $${ns}_vat / 100) * ${ns}_fx.rate), "$"), Text("In USD at " + ${ns}_fx.rate + ", with " + $${ns}_discount + "% off", "dim")], "Invoice", 4)`,
       )
     } else {
       out.push(
-        `${ns}_total = Tile([Stat("Invoice", @Round2(${ns}_hours * $${ns}_rate * (1 - $${ns}_discount / 100) * (1 + $${ns}_vat / 100)), "€"), Text($${ns}_discount + "% discount applied", "dim")], "total", 5)`,
+        `${ns}_total = Tile([Stat("Invoice", @Round2(${ns}_hours * $${ns}_rate * (1 - $${ns}_discount / 100) * (1 + $${ns}_vat / 100)), "€"), Text("With " + $${ns}_discount + "% off", "dim")], "Invoice", 4)`,
       )
     }
     return out.join('\n')
   }
 
-  // Follow-up #2 on Airlock (fresh JWT token)
-  if (req.mode === 'patch' && req.currentProgram.includes(`${ns}_tok = Query("jwt_decode"`) && req.parsed.secrets?.[0]) {
-    const fresh = req.parsed.secrets[0]
-    const clipIdMatch = req.currentProgram.match(/clipId:\s*"([^"]+)"/)
-    const originalClipId = clipIdMatch?.[1] ?? req.clipId
-    return [
-      `${ns}_tok = Query("jwt_decode", {ref: ${JSON.stringify(fresh.ref)}}, {claims: [], exp: null, expired: false, alg: ${JSON.stringify(fresh.alg ?? 'HS256')}}, 30)`,
-      `${ns}_verdict = Tile([Text(${ns}_tok.expired ? "Token still expired. Check issuer clock." : "Fresh token active. Ready to retry request.", ${ns}_tok.expired ? "alert" : "ok"), Clock(${ns}_tok.exp, "exp")], "diagnosis", 12)`,
-      `${ns}_key = Tile([Secret(${JSON.stringify(fresh.ref)}, ${JSON.stringify(fresh.label)}), Button("Copy curl with new token", @CopyLocal(${JSON.stringify(originalClipId)}, ${JSON.stringify(fresh.ref)}), "primary")], "airlock", 5)`,
-    ].join('\n')
-  }
+  // Follow-up on a sealed secret: a fresh one is pasted
+  const freshLines = freshSecretLines(req)
+  if (freshLines) return freshLines.join('\n')
 
-  // Initial Slack ask enrichment
+  // A task, first pass: the timer warns when the budget runs out, and the plan follows the issue
   if (req.mode === 'initial' && req.currentProgram.includes(`${ns}_issue = Query("github_issue"`)) {
-    const budgetSec = req.parsed.budgets?.[0]?.seconds ?? 14400
-    const warnThreshold = Math.round(budgetSec * 0.75)
-    return [
-      `${ns}_note = Text("Live GitHub sync · focus timer armed", "dim")`,
-      `${ns}_risk = $${ns}_elapsed > ${warnThreshold} && @Count($${ns}_done) < 2 ? Text("75% budget spent, under half done", "alert") : null`,
-      `${ns}_work = Tile([Timer(${budgetSec}, $${ns}_elapsed, $${ns}_running, $${ns}_t0), ${ns}_meter, ${ns}_risk], "budget", 4)`,
-      `${ns}_plan = Tile([Checklist(["Inspect issue reproduction steps", "Implement core fix & edge cases", "Verify tests pass locally", "Open PR & reply in Slack"], $${ns}_done), Text(@Count($${ns}_done) + " of 4 done", "dim")], "plan", 8)`,
-    ].join('\n')
+    const budgetSec = req.parsed.budgets?.[0]?.seconds
+    const out: string[] = []
+    if (budgetSec && req.currentProgram.includes(`${ns}_meter =`)) {
+      const warnThreshold = Math.round(budgetSec * 0.75)
+      out.push(
+        `${ns}_risk = $${ns}_elapsed > ${warnThreshold} && @Count($${ns}_done) < 2 ? Text("Most of the budget is spent and less than half is done", "alert") : null`,
+        `${ns}_work = Tile([Timer(${budgetSec}, $${ns}_elapsed, $${ns}_running, $${ns}_t0), ${ns}_meter, ${ns}_risk], "Focus timer", 4)`,
+      )
+    }
+    if (grounded) out.push(`${ns}_plan = Tile([Checklist(${JSON.stringify(planFromIssue(grounded))}, $${ns}_done)], "Plan", 4)`)
+    return out.join('\n')
   }
 
-  // Initial Airlock enrichment
+  // A failing request with a token, first pass
   if (req.mode === 'initial' && lower.includes('401') && req.parsed.secrets?.[0]?.kind === 'jwt') {
     const sec = req.parsed.secrets[0]
     return [
-      `${ns}_verdict = Tile([Text(${ns}_tok.expired ? "Token expired. The 401 is not your code." : "Token active. Check endpoint scope.", ${ns}_tok.expired ? "title" : "ok"), Clock(${ns}_tok.exp, "exp")], "diagnosis", 12)`,
-      `${ns}_key = Tile([Secret(${JSON.stringify(sec.ref)}, ${JSON.stringify(sec.label)}), Text("Paste a fresh JWT to rebuild curl locally", "dim")], "airlock", 5)`,
+      `${ns}_verdict = Tile([Text(${ns}_tok.expired ? "Token expired. The 401 is not your code." : "The token is valid. Check the scope of the endpoint.", ${ns}_tok.expired ? "title" : "ok"), Clock(${ns}_tok.exp, "Token expiry")], "Diagnosis", 4)`,
+      `${ns}_key = Tile([Secret(${JSON.stringify(sec.ref)}, ${JSON.stringify(sec.label)}), Text("Paste a fresh token and the request is rebuilt here.", "dim")], "Token", 4)`,
     ].join('\n')
   }
 
   return ''
 }
 
+/**
+ * What a freshly pasted secret changes on a sealed-secret bench: the token is swapped, the verdict is
+ * read again, and the request can be copied with the new secret. Null when the paste is not that.
+ */
+function freshSecretLines(req: ReflexRequestPayload): string[] | null {
+  const ns = req.benchId
+  const fresh = req.parsed.secrets?.[0]
+  if (req.mode !== 'patch' || !fresh || !req.currentProgram.includes(`${ns}_key = Tile([Secret(`)) return null
+  const hasRequest = req.currentProgram.split('\n').some((l) => l.startsWith(`${ns}_req =`))
+  const secret = `Secret(${JSON.stringify(fresh.ref)}, ${JSON.stringify(fresh.label)})`
+  // The request is rebuilt in the browser from the first clip of the bench, which is the one sent as clipId.
+  const key = hasRequest
+    ? `${ns}_key = Tile([${secret}, Button("Copy curl with new token", @CopyLocal(${JSON.stringify(req.clipId)}, ${JSON.stringify(fresh.ref)}), "primary")], "Token", 4)`
+    : `${ns}_key = Tile([${secret}], "Token", 4)`
+  if (fresh.kind === 'jwt' && req.currentProgram.includes(`${ns}_tok = Query("jwt_decode"`)) {
+    return [
+      `${ns}_tok = Query("jwt_decode", {ref: ${JSON.stringify(fresh.ref)}}, {claims: [], exp: null, expired: false, alg: ${JSON.stringify(fresh.alg ?? 'HS256')}}, 30)`,
+      `${ns}_verdict = Tile([Text(${ns}_tok.expired ? "This token has expired too. Check the issuer clock." : "The new token is valid. Retry the request.", ${ns}_tok.expired ? "alert" : "ok"), Clock(${ns}_tok.exp, "Token expiry")], "Diagnosis", 4)`,
+      key,
+    ]
+  }
+  return [`${ns}_verdict = Tile([Text("The new secret is sealed. Retry the request with it.", "ok")], "Diagnosis", 4)`, key]
+}
+
+/** Words that look like code names but are ordinary product names. */
+const KNOWN_NAMES = new Set([
+  'github', 'gitlab', 'javascript', 'typescript', 'openui', 'openai', 'macos', 'ios', 'iphone', 'ipad', 'readme', 'devtools',
+  'graphql', 'postgresql', 'mysql', 'nodejs', 'webkit', 'youtube', 'whatsapp', 'paypal', 'linkedin', 'eslint', 'vscode',
+])
+
+const CODE_FILE_RE = /[\w./-]*[\w-]+\.(?:tsx?|jsx?|mjs|cjs|py|go|rs|rb|java|kt|swift|css|scss|vue|svelte|php|cs|cpp|c|h|json|ya?ml|sql|sh)\b/g
+const CODE_NAME_RE = /\b[a-z]+[A-Z][A-Za-z0-9]*\b|\b[A-Z][a-z0-9]+(?:[A-Z][a-z0-9]+)+\b|\b[a-z]{2,}_[a-z][a-z_]*\b/g
+
+/**
+ * The files, code names and issue numbers that the words of a statement name and that appear nowhere in what
+ * the model was given: the paste, the issue, the bench as it stands. A plan that sends someone to "format.ts:42"
+ * for an issue about a slider was copied from an example, not read from the issue.
+ */
+export function ungroundedNames(line: string, corpus: string): string[] {
+  const known = corpus.toLowerCase()
+  const said = Array.from(line.matchAll(/"((?:[^"\\]|\\.)*)"/g), (m) => m[1]).join(' \n ')
+  const names = new Set<string>()
+  for (const m of said.matchAll(CODE_FILE_RE)) names.add(m[0].split('/').pop() ?? m[0])
+  for (const m of said.replace(CODE_FILE_RE, ' ').matchAll(CODE_NAME_RE)) names.add(m[0])
+  for (const m of said.matchAll(/#\d{1,6}\b/g)) names.add(m[0])
+  return [...names].filter((name) => !KNOWN_NAMES.has(name.toLowerCase()) && !known.includes(name.toLowerCase()))
+}
+
+/**
+ * What a model wrote, with the parts that must not be left to chance put in by rule:
+ * after a fresh secret the token, the verdict and the copy button are always there,
+ * and a task whose issue could be read always gets a plan.
+ */
+export function enforceReflexPatch(req: ReflexRequestPayload, modelPatch: string, issue: GitHubIssueData | null = null): string {
+  const ns = req.benchId
+  // What the model was given to read. A plan or a diagnosis that names a file, a function or an issue found
+  // nowhere in it is dropped: the bench keeps the steps it has, or gets the ones made by rule below.
+  const corpus = [req.redactedText, req.currentProgram, issue?.found ? `#${issue.number} ${issue.title}\n${issue.body ?? ''}` : ''].join('\n')
+  const lines = modelPatch
+    .split('\n')
+    .filter((l) => l.trim().length > 0)
+    .filter((l) => {
+      const id = lineId(l)
+      return (id !== `${ns}_plan` && id !== `${ns}_cause`) || ungroundedNames(l, corpus).length === 0
+    })
+
+  const fresh = freshSecretLines(req)
+  if (fresh) {
+    const owned = new Set(fresh.map(lineId))
+    return [...lines.filter((l) => !owned.has(lineId(l))), ...fresh].join('\n')
+  }
+
+  const isTask = req.currentProgram.includes(`${ns}_issue = Query("github_issue"`)
+  // A follow-up on a task changes several tiles at once (the second issue, the deadline, the budget and its meter,
+  // the plan). Whatever the model left out of that set is filled in by rule, so the tiles never disagree.
+  if (req.mode === 'patch' && isTask && lines.length > 0) {
+    // The date and the budget are facts read from the pasted words: there the rule-made line wins.
+    const facts = new Set([`${ns}_due`, `${ns}_budget`, `${ns}_meter`])
+    for (const line of buildDeterministicReflexFallback(req, issue).split('\n')) {
+      const id = lineId(line)
+      if (!line.trim() || !id) continue
+      const at = lines.findIndex((l) => lineId(l) === id)
+      if (at < 0) lines.push(line)
+      else if (facts.has(id)) lines[at] = line
+    }
+  }
+  if (req.mode === 'initial' && isTask && issue?.found && (issue.body ?? '').trim() && !lines.some((l) => lineId(l) === `${ns}_plan`)) {
+    lines.push(`${ns}_plan = Tile([Checklist(${JSON.stringify(planFromIssue(issue))}, $${ns}_done)], "Plan", 4)`)
+  }
+  return lines.join('\n')
+}
+
+export interface ReflexResult {
+  patch: string
+  /** The rule-made version of the same change, for the browser to fall back on if the model's patch does not hold. */
+  fallbackPatch: string
+  brain: BrainId
+  /** The model that wrote `patch`, when one did. */
+  model?: string
+  /** What a model read in a pasted text: its kind, its date and effort, steps and a reply. */
+  reading?: Reading | null
+  /** The model that read it. */
+  readModel?: string
+  ttftMs: number
+  totalMs: number
+}
+
+/** The issue a paste names, read from GitHub. Waits a moment at most: the bench is already on screen. */
+async function readIssueContext(req: ReflexRequestPayload): Promise<GitHubIssueData | null> {
+  const ref = issueRefOf(req)
+  if (!ref) return null
+  try {
+    return await Promise.race([
+      fetchGitHubIssue(ref.repo, ref.number),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
+    ])
+  } catch {
+    return null
+  }
+}
+
+/** A pasted text a model should read: prose, with no table, request, trace or secret in it. */
+function isProse(req: ReflexRequestPayload): boolean {
+  const kind = req.parsed.kind
+  return (kind === 'issue' || kind === 'notes' || kind === 'email' || kind === 'text') && (req.parsed.secrets?.length ?? 0) === 0
+}
+
+export interface ModelAnswer {
+  text: string
+  brain: Exclude<BrainId, 'local-fallback'>
+  model: string
+}
+
+/** How long the fast model may stay silent before Claude Haiku is asked the same question alongside it. */
+const HEDGE_MS = 1200
+
+/**
+ * One question to the fastest model that answers. The fast model (gpt-oss on Cerebras, then on Groq) is asked
+ * first. If it has said nothing after a moment, or has failed, Claude Haiku is asked too, and the first usable
+ * answer wins: one slow provider does not hold the bench up. Null when none is configured or none answers.
+ */
+/**
+ * Whether an answer can be used. An empty edit with a normal stop is the answer "nothing to change" (the seed is
+ * already right): it is used, and it costs nothing. An empty reading, or an answer cut off by the token limit before
+ * it said anything, is not usable, but the provider worked: it is not counted against it.
+ */
+function checkUsable(out: { text: string; finish: string }, raw?: boolean) {
+  if (out.text.trim()) return
+  if (raw) throw new UnusableAnswer('empty reading')
+  if (out.finish === 'length') throw new UnusableAnswer('cut off before it said anything')
+}
+
+export async function askModel(opts: {
+  system: string
+  userContent: string
+  raw?: boolean
+  onChunk?: (delta: string, brain: BrainId) => void
+  /** Swapped in for tests. */
+  fetchImpl?: typeof fetch
+}): Promise<ModelAnswer | null> {
+  const { hasCerebras, hasGroq, hasAnthropic, preferred } = getProviderCapabilities()
+  const now = Date.now()
+  const useCerebras = (preferred === 'auto' || preferred === 'cerebras') && hasCerebras && now >= cerebrasSkipUntil && canSpendProvider('cerebras')
+  const useGroq = (preferred === 'auto' || preferred === 'groq') && hasGroq && canSpendProvider('groq')
+  const useHaiku = hasAnthropic && canSpendProvider('haiku')
+  const why = (who: string, err: unknown) => {
+    // DEBUG_PROVIDERS=1 says why a provider was skipped. Never the request, never a key.
+    if (process.env.DEBUG_PROVIDERS) console.error(`[cmdv] ${who} failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+
+  const fast = async (): Promise<ModelAnswer | null> => {
+    if (useCerebras) {
+      try {
+        recordProviderCall('cerebras')
+        const model = process.env.CEREBRAS_MODEL?.trim() || 'gpt-oss-120b'
+        const out = await callOpenAICompatible({
+          url: 'https://api.cerebras.ai/v1/chat/completions',
+          apiKey: process.env.CEREBRAS_API_KEY!.trim(),
+          model,
+          system: opts.system,
+          raw: opts.raw,
+          userContent: opts.userContent,
+          timeoutMs: 3000,
+          reasoningEffort: /gpt-oss/i.test(model) ? 'low' : undefined,
+          onChunk: (delta) => opts.onChunk?.(delta, 'cerebras'),
+          fetchImpl: opts.fetchImpl,
+        })
+        checkUsable(out, opts.raw)
+        return { text: out.text, brain: 'cerebras', model }
+      } catch (err) {
+        why('cerebras', err)
+        // A model that had nothing usable to say for this paste is not a provider that is down.
+        if (!(err instanceof UnusableAnswer)) recordCerebrasFailure()
+      }
+    }
+    if (useGroq) {
+      try {
+        recordProviderCall('groq')
+        const model = process.env.GROQ_MODEL?.trim() || 'openai/gpt-oss-120b'
+        const out = await callOpenAICompatible({
+          url: 'https://api.groq.com/openai/v1/chat/completions',
+          apiKey: process.env.GROQ_API_KEY!.trim(),
+          model,
+          system: opts.system,
+          raw: opts.raw,
+          userContent: opts.userContent,
+          timeoutMs: 2500,
+          onChunk: (delta) => opts.onChunk?.(delta, 'groq'),
+          fetchImpl: opts.fetchImpl,
+        })
+        checkUsable(out, opts.raw)
+        return { text: out.text, brain: 'groq', model: model.split('/').pop() ?? model }
+      } catch (err) {
+        why('groq', err)
+      }
+    }
+    return null
+  }
+
+  let haiku: Promise<ModelAnswer | null> | null = null
+  const askHaiku = (): Promise<ModelAnswer | null> => {
+    if (!useHaiku) return Promise.resolve(null)
+    haiku ??= (async () => {
+      try {
+        recordProviderCall('haiku')
+        const text = await callHaikuReflexStream(opts.userContent, (delta) => opts.onChunk?.(delta, 'haiku'), opts.system, opts.raw)
+        // An empty edit means "nothing to change"; an empty reading is no reading.
+        if (!text.trim() && opts.raw) throw new Error('Empty Haiku reading')
+        return { text, brain: 'haiku' as const, model: process.env.ANTHROPIC_MODEL?.trim() || 'claude-haiku-5-5' }
+      } catch (err) {
+        why('haiku', err)
+        return null
+      }
+    })()
+    return haiku
+  }
+
+  if (!useCerebras && !useGroq) return askHaiku()
+
+  return new Promise<ModelAnswer | null>((resolve) => {
+    let done = false
+    let pending = 1 // the fast model
+    const finish = (answer: ModelAnswer | null) => {
+      if (done) return
+      if (answer) {
+        done = true
+        resolve(answer)
+        return
+      }
+      pending -= 1
+      if (pending === 0) {
+        done = true
+        resolve(null)
+      }
+    }
+    const startHaiku = () => {
+      if (haiku || !useHaiku) return
+      pending += 1
+      void askHaiku().then(finish)
+    }
+    const hedge = setTimeout(startHaiku, HEDGE_MS)
+    void fast().then((answer) => {
+      clearTimeout(hedge)
+      // The fast model failed before the hedge fired: Haiku is asked now.
+      if (!answer) startHaiku()
+      finish(answer)
+    })
+  })
+}
+
+/** A model reads a pasted text and says what is in it. Null when no model answers or the answer cannot be used. */
+async function readPaste(req: ReflexRequestPayload): Promise<{ reading: Reading; model: string } | null> {
+  const answer = await askModel({ system: READER_SYSTEM, userContent: readerUserContent(req.redactedText, req.now, req.tz), raw: true })
+  if (!answer) return null
+  const reading = parseReading(answer.text, req.redactedText)
+  if (!reading) return null
+  // A step that names a file, a tool or a code name found nowhere in the text was not read from it.
+  reading.steps = reading.steps.filter((step) => ungroundedNames(JSON.stringify(step), req.redactedText).length === 0)
+  return { reading, model: answer.model }
+}
+
+/**
+ * What the server adds to a paste the browser has already drawn by rule.
+ *
+ * A pasted text (a message, a task, notes) is READ by a model: it says what kind of thing it is, points at the
+ * words that carry the date, the effort and the reference, and writes the steps and the reply. The browser
+ * checks those words against the text and rebuilds the bench from them.
+ *
+ * OpenUI Lang is COMPOSED by a model where the bench itself changes shape: a follow-up paste onto a bench,
+ * a stack trace, a sealed token, and the plan of a task whose GitHub issue could be read.
+ */
 export async function runReflexBrain(
   req: ReflexRequestPayload,
   onChunk: (delta: string, brain: BrainId) => void,
-): Promise<{ patch: string; brain: BrainId; ttftMs: number; totalMs: number }> {
+): Promise<ReflexResult> {
   const started = performance.now()
   let ttftMs = 0
+
+  const prose = req.mode === 'initial' && isProse(req)
+  const reader = prose ? readPaste(req).catch(() => null) : Promise.resolve(null)
+
+  const issue = await readIssueContext(req)
+  // What the issue says, for the model to plan from. It is public text, but it is still checked for secrets.
+  const excerpt = issue?.found ? (issue.body ?? '').replace(/\r/g, '').replace(/\n{3,}/g, '\n\n').slice(0, 900) : ''
+  const issueForModel =
+    issue?.found && !containsUnredactedSecret(`${issue.title}\n${excerpt}`)
+      ? { number: issue.number, title: issue.title, state: issue.state, labels: issue.labels, body: excerpt }
+      : undefined
+
+  const fallbackPatch = buildDeterministicReflexFallback(req, issue)
+  // A pasted text is rebuilt from its reading. Only the plan of a task with a readable issue is composed on top.
+  const compose = !prose || Boolean(issueForModel && excerpt.trim())
+
   const userContent = JSON.stringify({
     benchId: req.benchId,
     clipId: req.clipId,
     mode: req.mode,
+    kind: req.parsed.kind,
     redactedText: req.redactedText.slice(0, 1800),
     facts: req.parsed.facts ?? [],
     issues: req.parsed.issues ?? [],
+    issue: issueForModel,
     deadlines: req.parsed.deadlines ?? [],
     budgets: req.parsed.budgets ?? [],
     secrets: req.parsed.secrets ?? [],
+    people: req.parsed.people ?? [],
+    actions: req.parsed.actions ?? [],
+    error: req.parsed.error ?? undefined,
     currentProgram: req.currentProgram.slice(0, 2600),
   })
 
-  const { hasCerebras, hasGroq, hasAnthropic, preferred } = getProviderCapabilities()
-  const now = Date.now()
-
-  const order: Array<'cerebras' | 'groq' | 'haiku'> =
-    preferred === 'anthropic'
-      ? ['haiku']
-      : preferred === 'groq'
-        ? ['groq', 'haiku']
-        : preferred === 'cerebras'
-          ? ['cerebras', 'haiku']
-          : ['cerebras', 'groq', 'haiku']
-
-  for (const provider of order) {
-    if (provider === 'cerebras' && hasCerebras && now >= cerebrasSkipUntil && canSpendProvider('cerebras')) {
-      try {
-        recordProviderCall('cerebras')
-        const patch = await callOpenAICompatible({
-          url: 'https://api.cerebras.ai/v1/chat/completions',
-          apiKey: process.env.CEREBRAS_API_KEY!.trim(),
-          model: process.env.CEREBRAS_MODEL?.trim() || 'gpt-oss-120b',
+  const [answer, read] = await Promise.all([
+    compose
+      ? askModel({
+          system: REFLEX_SYSTEM,
           userContent,
-          timeoutMs: 2200,
-          onChunk: (delta) => {
+          onChunk: (delta, brain) => {
             if (!ttftMs) ttftMs = Math.round(performance.now() - started)
-            onChunk(delta, 'cerebras')
+            onChunk(delta, brain)
           },
         })
-        return { patch, brain: 'cerebras', ttftMs: ttftMs || Math.round(performance.now() - started), totalMs: Math.round(performance.now() - started) }
-      } catch {
-        recordCerebrasFailure()
-      }
-    }
+      : Promise.resolve(null),
+    reader,
+  ])
 
-    if (provider === 'groq' && hasGroq && canSpendProvider('groq')) {
-      try {
-        recordProviderCall('groq')
-        const patch = await callOpenAICompatible({
-          url: 'https://api.groq.com/openai/v1/chat/completions',
-          apiKey: process.env.GROQ_API_KEY!.trim(),
-          model: process.env.GROQ_MODEL?.trim() || 'openai/gpt-oss-120b',
-          userContent,
-          timeoutMs: 2500,
-          onChunk: (delta) => {
-            if (!ttftMs) ttftMs = Math.round(performance.now() - started)
-            onChunk(delta, 'groq')
-          },
-        })
-        return { patch, brain: 'groq', ttftMs: ttftMs || Math.round(performance.now() - started), totalMs: Math.round(performance.now() - started) }
-      } catch {
-        // fall through to Haiku
-      }
-    }
-
-    if (provider === 'haiku' && hasAnthropic && canSpendProvider('haiku')) {
-      try {
-        recordProviderCall('haiku')
-        const patch = await callHaikuReflexStream(userContent, (delta) => {
-          if (!ttftMs) ttftMs = Math.round(performance.now() - started)
-          onChunk(delta, 'haiku')
-        })
-        return { patch, brain: 'haiku', ttftMs: ttftMs || Math.round(performance.now() - started), totalMs: Math.round(performance.now() - started) }
-      } catch {
-        // fall through to deterministic fallback
-      }
-    }
-  }
-
-  const fallbackPatch = buildDeterministicReflexFallback(req)
   const totalMs = Math.max(1, Math.round(performance.now() - started))
-  return { patch: fallbackPatch, brain: 'local-fallback', ttftMs: totalMs, totalMs }
+  return {
+    patch: answer ? enforceReflexPatch(req, answer.text, issue) : fallbackPatch,
+    fallbackPatch,
+    brain: answer?.brain ?? 'local-fallback',
+    model: answer?.model,
+    reading: read?.reading ?? null,
+    readModel: read?.model,
+    ttftMs: ttftMs || totalMs,
+    totalMs,
+  }
 }
-
-// ---- Background Idle Consolidator (Claude Haiku 5.5 + 1h prompt cache) --------------------------
 
 const VerdictSchema = z.object({
   verdict: z.enum(['none', 'merge', 'refine']),
@@ -368,73 +732,9 @@ const VerdictSchema = z.object({
   patch: z.string(),
 })
 
-export interface ConsolidateRequestPayload {
-  v: number
-  device: string
-  focus: string
-  dismissed: string[]
-  benches: BenchDigest[]
-}
+export type { ConsolidateRequestPayload }
 
-/**
- * Deterministic fallback consolidator (also used if Anthropic API key is absent/offline).
- */
-export function buildDeterministicConsolidation(req: ConsolidateRequestPayload): ConsolidationVerdict {
-  const dismissed = new Set(req.dismissed ?? [])
-  const benches = req.benches ?? []
-  const pairKey = (x: string, y: string) => [x, y].sort().join('+')
-
-  // Look for issue + timesheet sharing a project key (e.g. proj:checkout)
-  for (const a of benches) {
-    if (a.kind !== 'issue') continue
-    for (const b of benches) {
-      if (b.id === a.id || b.kind !== 'timesheet') continue
-      if (dismissed.has(pairKey(a.id, b.id))) continue
-      const sharedProj = a.keys.find((k) => k.startsWith('proj:') && b.keys.includes(k))
-      if (!sharedProj) continue
-      const projName = sharedProj.slice(5)
-      const projCol = b.schema?.cols.find((c) => /project|task/i.test(c.name))?.name ?? 'Project'
-      const hoursCol = b.schema?.cols.find((c) => /hour|hrs|^h$/i.test(c.name))?.name ?? 'Hours'
-      const groupedFact = b.facts.find((f) => f.k === 'hours.sum_by_project')?.v as Record<string, number> | undefined
-      const logged = groupedFact?.[projName] ?? 0
-      const budgetFact = a.facts.find((f) => f.k === 'budget.hours')?.v
-      const budget = typeof budgetFact === 'number' ? budgetFact : 4
-      const leftMins = Math.max(0, Math.round((budget - logged) * 60))
-      const leftStr = leftMins >= 60 ? `${Math.floor(leftMins / 60)}h ${leftMins % 60}m` : `${leftMins}m`
-      const aSections = a.sections.join(', ')
-      const bSections = b.sections.filter((s) => !s.endsWith('_shape')).join(', ')
-
-      return {
-        verdict: 'merge',
-        a: a.id,
-        b: b.id,
-        kind: 'link',
-        confidence: 'high',
-        why: `same project · ${projName}`,
-        headline: `${logged}h of ${budget}h already logged — ${leftStr} left`,
-        patch: [
-          `m_rows = @Filter(${b.id}_data.rows, ${JSON.stringify(projCol)}, "contains", ${JSON.stringify(projName)})`,
-          `m_logged = @Sum(m_rows.${hoursCol})`,
-          `m_spent = m_logged + $${a.id}_elapsed / 3600`,
-          `${a.id}_meter = Meter(m_spent, ${a.id}_budget, ${JSON.stringify(`of ${budget}h (incl. timesheet)`)}, "h")`,
-          `${a.id}_note = Text(@Hm(${a.id}_budget - m_spent) + " left · " + m_logged + "h already logged", "accent")`,
-          `m_root = Bench([${aSections}, ${bSections}])`,
-        ].join('\n'),
-      }
-    }
-  }
-
-  return {
-    verdict: 'none',
-    a: null,
-    b: null,
-    kind: null,
-    confidence: 'low',
-    why: '',
-    headline: '',
-    patch: '',
-  }
-}
+export { buildDeterministicConsolidation }
 
 export interface VisionRequestPayload {
   benchId: string
@@ -466,12 +766,12 @@ export async function runVisionBrain(req: VisionRequestPayload): Promise<{
 
   if (!client || !canSpendProvider('haiku')) {
     return {
-      gist: `Extracted · ${fileLabel}`,
+      gist: fileLabel,
       keys: [`file:${fileLabel.toLowerCase()}`],
       facts: [{ k: 'image.file', v: fileLabel, ref: `${ns}_photo` }],
       patch: [
-        `${ns}_gist = Text(${JSON.stringify(`Captured ${fileLabel}`)}, "title")`,
-        `${ns}_note = Text("Local preview ready (connect ANTHROPIC_API_KEY for live Vision extraction)", "dim")`,
+        `${ns}_gist = Text("The photo is saved here.", "title")`,
+        `${ns}_note = Text("Reading what is in it needs a model key on the server.", "dim")`,
       ].join('\n'),
       latencyMs: Math.max(1, Math.round(performance.now() - started)),
       brain: 'local-fallback',
@@ -493,7 +793,7 @@ export async function runVisionBrain(req: VisionRequestPayload): Promise<{
         system: [
           {
             type: 'text',
-            text: `${REFLEX_SYSTEM}\n\n## Vision Image Extraction Rules\nYou receive a dropped photo or screenshot (e.g., receipt, invoice, Slack message, error dialog, flight ticket, palette). Keep \`${ns}_photo = Tile([Photo("${req.clipId}", "${fileLabel}")], "image", 5)\` in \`${ns}_root = Bench([...])\` and generate rich interactive OpenUI Lang tiles (Stat for amounts/totals, Slider for tip/split, Checklist for action items, Clock for deadlines, Code for errors, Button with @CopyText for expense/reply summary) prefixed with \`${ns}_\`. Never write \`root =\`. Return JSON matching the schema.`,
+            text: `${REFLEX_SYSTEM}\n\n## Vision Image Extraction Rules\nYou receive a dropped photo or screenshot (e.g., receipt, invoice, Slack message, error dialog, flight ticket, palette). Keep \`${ns}_photo = Tile([Photo("${req.clipId}", "${fileLabel}")], "Photo", 4)\` in \`${ns}_root = Bench([...])\` and add at most four more Tiles, each span 4 with a 1-3 word sentence-case label and ONE main fact (Stat for an amount or total, Clock for a deadline, Slider for tip or split, Checklist for action items, Code for an error, Button with @CopyText for a summary to send) prefixed with \`${ns}_\`. Never write \`root =\`. Return JSON matching the schema.`,
           },
         ],
         messages: [
@@ -531,12 +831,12 @@ export async function runVisionBrain(req: VisionRequestPayload): Promise<{
     }
   } catch {
     return {
-      gist: `Image · ${fileLabel}`,
+      gist: fileLabel,
       keys: [`file:${fileLabel.toLowerCase()}`],
       facts: [{ k: 'image.file', v: fileLabel, ref: `${ns}_photo` }],
       patch: [
-        `${ns}_gist = Text(${JSON.stringify(fileLabel)}, "title")`,
-        `${ns}_note = Text("Could not extract text from image — kept visual preview", "dim")`,
+        `${ns}_gist = Text("The photo is saved here.", "title")`,
+        `${ns}_note = Text("It could not be read this time.", "dim")`,
       ].join('\n'),
       latencyMs: Math.round(performance.now() - started),
       brain: 'local-fallback',
@@ -607,6 +907,23 @@ export async function runConsolidatorBrain(req: ConsolidateRequestPayload): Prom
     }
 
     const parsed = response.parsed_output
+    // A task and a timesheet that share a project are a pair the local rule knows exactly:
+    // its numbers are computed, not written, and it respects what the user already dismissed.
+    // The model sometimes passes on that pair or misstates the hours, so the local verdict wins there.
+    const local = buildDeterministicConsolidation(req)
+    if (local.verdict === 'merge') {
+      const samePair =
+        parsed.verdict === 'merge' &&
+        [parsed.a, parsed.b].sort().join('+') === [local.a, local.b].sort().join('+')
+      if (parsed.verdict !== 'merge' || samePair) {
+        return {
+          verdict: local,
+          latencyMs: Math.round(performance.now() - started),
+          brain: 'local-fallback',
+          cacheReadTokens,
+        }
+      }
+    }
     return {
       verdict: {
         ...parsed,

@@ -46,4 +46,19 @@ export const PctFn = defineFunction({
   },
 })
 
-export const customFunctions = [HmFn, Round2Fn, PctFn]
+export const MoneyFn = defineFunction({
+  name: 'Money',
+  description: 'Format an amount with its currency sign and two decimals, e.g. Money(1234.5, "€") -> "€1,234.50"',
+  params: z.object({
+    value: z.number(),
+    unit: z.string().optional(),
+  }),
+  returns: z.string(),
+  fn: ({ value, unit }) => {
+    const n = Number.isFinite(value) ? value : 0
+    const text = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(Math.abs(n))
+    return `${n < 0 ? '-' : ''}${unit ?? ''}${text}`
+  },
+})
+
+export const customFunctions = [HmFn, Round2Fn, PctFn, MoneyFn]

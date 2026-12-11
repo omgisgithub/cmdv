@@ -3,17 +3,23 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>⌘V — The prompt is your clipboard</title>
+    <title>⌘V. Paste anything.</title>
     <link rel="manifest" href="/manifest.webmanifest" />
-    <meta name="theme-color" content="#0B0B0C" />
+    <meta name="theme-color" content="#FFFFFF" />
+    <script>
+      // The notch panel is a black island: say so before the first paint, so it never flashes white.
+      if (/[?&]surface=notch(&|$)/.test(location.search) || (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.cmdv)) {
+        document.documentElement.dataset.surface = 'notch'
+      }
+    </script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
-      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wdth,wght@12..96,75..100,200..800&display=swap"
       rel="stylesheet"
     />
   </head>
-  <body class="bg-[#0B0B0C] text-[#F2F2F0] antialiased selection:bg-[#FF4F00]/30 selection:text-white">
+  <body>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

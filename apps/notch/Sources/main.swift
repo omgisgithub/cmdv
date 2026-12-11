@@ -82,6 +82,10 @@ final class CmdVNotchController: NSObject, NSApplicationDelegate, WKScriptMessag
     private var panel: NotchPanel!
     private var container: DropNotchView!
     private var webView: WKWebView!
+    private var webWidth: NSLayoutConstraint!
+    private var webHeight: NSLayoutConstraint!
+    /// Room left at the top of the expanded panel for the hardware notch.
+    private let notchInset: CGFloat = 28
     private var collapsedBar: NSView!
     private var collapsedLeftLabel: NSTextField!
     private var collapsedRightLabel: NSTextField!
@@ -115,6 +119,46 @@ final class CmdVNotchController: NSObject, NSApplicationDelegate, WKScriptMessag
         setupOptionHoldMonitor()
         setupTopEdgeDragWatcher()
         applyMode(.collapsed, animated: false)
+        if let out = ProcessInfo.processInfo.environment["CMDV_NOTCH_SELFTEST"], !out.isEmpty {
+            runSelfTest(writingTo: out)
+        }
+    }
+
+    /// `CMDV_NOTCH_SELFTEST=/path/shot.png CmdVNotch`: opens the panel, pastes a sample, prints the sizes
+    /// the panel and the page ended up with, saves what the page shows, and quits.
+    private func runSelfTest(writingTo path: String) {
+        func say(_ line: String) {
+            print(line)
+            fflush(stdout)
+        }
+        func waitForPage(_ tries: Int, then: @escaping () -> Void) {
+            if pageReady || tries <= 0 { then(); return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { waitForPage(tries - 1, then: then) }
+        }
+        waitForPage(40) { [weak self] in
+            guard let self else { return }
+            say("pageReady=\(self.pageReady)")
+            self.applyMode(.expanded, animated: true)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                self.evalJS("window.__cmdvInjectClip && window.__cmdvInjectClip({text: 'Fix this before Thu 3pm PST pls: thesysdev/openui#1869. Budget 4h.', forceNew: true});")
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6.0) {
+                say("panel=\(Int(self.panel.frame.width))x\(Int(self.panel.frame.height)) container=\(Int(self.container.bounds.width))x\(Int(self.container.bounds.height)) webView=\(Int(self.webView.frame.origin.x)),\(Int(self.webView.frame.origin.y)) \(Int(self.webView.frame.width))x\(Int(self.webView.frame.height))")
+                let probe = "JSON.stringify({w: innerWidth, h: innerHeight, pageW: document.documentElement.scrollWidth, surface: document.documentElement.dataset.surface || '', tiles: document.querySelectorAll('.tile').length, proofBottom: Math.round(document.querySelector('.proof')?.getBoundingClientRect().bottom ?? -1)})"
+                self.webView.evaluateJavaScript(probe) { value, _ in
+                    say("page=\(value as? String ?? "no answer")")
+                    self.webView.takeSnapshot(with: nil) { image, error in
+                        if let tiff = image?.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff), let png = rep.representation(using: .png, properties: [:]) {
+                            try? png.write(to: URL(fileURLWithPath: path))
+                            say("snapshot=\(path)")
+                        } else {
+                            say("snapshot failed: \(error?.localizedDescription ?? "no image")")
+                        }
+                        NSApp.terminate(nil)
+                    }
+                }
+            }
+        }
     }
 
     private func hardwareNotchWidth(for screen: NSScreen) -> CGFloat {
@@ -279,12 +323,25 @@ final class CmdVNotchController: NSObject, NSApplicationDelegate, WKScriptMessag
         // 3. Expanded Live OpenUI WKWebView
         let config = WKWebViewConfiguration()
         config.userContentController.add(self, name: "cmdv")
-        webView = WKWebView(frame: container.bounds, configuration: config)
-        webView.autoresizingMask = [.width, .height]
+        let full = panelFrame(for: .expanded)
+        webView = WKWebView(frame: NSRect(x: 0, y: 0, width: full.width, height: full.height - notchInset), configuration: config)
+        webView.translatesAutoresizingMaskIntoConstraints = false
         webView.navigationDelegate = self
+        webView.uiDelegate = self
         webView.setValue(false, forKey: "drawsBackground")
         webView.isHidden = true
         container.addSubview(webView)
+        // The page keeps the size of the open panel and hangs from its top, below the hardware notch.
+        // The panel grows around it. (Resizing the page with the panel made it twice the panel's size:
+        // only its bottom left corner was on screen.)
+        webWidth = webView.widthAnchor.constraint(equalToConstant: full.width)
+        webHeight = webView.heightAnchor.constraint(equalToConstant: full.height - notchInset)
+        NSLayoutConstraint.activate([
+            webView.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+            webView.topAnchor.constraint(equalTo: container.topAnchor, constant: notchInset),
+            webWidth,
+            webHeight,
+        ])
 
         if let url = URL(string: appUrlString) {
             webView.load(URLRequest(url: url))
@@ -324,8 +381,9 @@ final class CmdVNotchController: NSObject, NSApplicationDelegate, WKScriptMessag
         webView.isHidden = (next != .expanded)
 
         if next == .expanded {
-            // Leave 32px hardware-notch safe top inset inside the expanded panel
-            webView.frame = NSRect(x: 0, y: 0, width: targetFrame.width, height: targetFrame.height - 28)
+            // The open panel can differ from screen to screen: the page takes its size, less the notch inset.
+            webWidth.constant = targetFrame.width
+            webHeight.constant = targetFrame.height - notchInset
             NSApp.activate(ignoringOtherApps: true)
             panel.makeKeyAndOrderFront(nil)
         }
@@ -432,9 +490,21 @@ final class CmdVNotchController: NSObject, NSApplicationDelegate, WKScriptMessag
     private func injectClipboardAndExpand() {
         let pb = NSPasteboard.general
         if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-           let first = urls.first,
-           ["png", "jpg", "jpeg", "webp"].contains(first.pathExtension.lowercased()) {
-            injectImageFileAndExpand(first)
+           let first = urls.first {
+            let ext = first.pathExtension.lowercased()
+            if ["png", "jpg", "jpeg", "webp"].contains(ext) {
+                injectImageFileAndExpand(first)
+                return
+            }
+            // A copied file also puts its Finder icon on the pasteboard: reading on would show the icon.
+            // A text file is read; any other file is named back on the page.
+            let textExts: Set<String> = ["txt", "md", "markdown", "csv", "tsv", "json", "log", "yml", "yaml", "toml", "ini", "env", "xml", "html", "css", "js", "ts", "tsx", "py", "rb", "go", "rs", "sh", "sql", "ics", "vcf"]
+            if textExts.contains(ext), let data = try? Data(contentsOf: first), data.count < 2_000_000,
+               let text = String(data: data, encoding: .utf8), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                injectTextAndExpand(text)
+                return
+            }
+            injectUnreadFileAndExpand(first)
             return
         }
         if let pngData = pb.data(forType: .png) {
@@ -453,6 +523,17 @@ final class CmdVNotchController: NSObject, NSApplicationDelegate, WKScriptMessag
             return
         }
         applyMode(.expanded, animated: true)
+    }
+
+    private func injectUnreadFileAndExpand(_ url: URL) {
+        applyMode(.expanded, animated: true)
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        let type = url.pathExtension.lowercased() == "pdf" ? "application/pdf" : ""
+        let payload: [String: Any] = ["file": ["name": url.lastPathComponent, "type": type, "size": size]]
+        if let data = try? JSONSerialization.data(withJSONObject: payload),
+           let json = String(data: data, encoding: .utf8) {
+            evalJS("window.__cmdvInjectClip && window.__cmdvInjectClip(\(json));")
+        }
     }
 
     private func injectTextAndExpand(_ text: String, html: String? = nil) {
@@ -504,6 +585,19 @@ final class CmdVNotchController: NSObject, NSApplicationDelegate, WKScriptMessag
         } else if type == "copy", let text = body["text"] as? String {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(text, forType: .string)
+        } else if type == "open", let raw = body["url"] as? String, let url = URL(string: raw),
+                  let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" {
+            // The page has no tabs to open a link in: it goes to the default browser.
+            NSWorkspace.shared.open(url)
+        } else if type == "save", let text = body["text"] as? String, let rawName = body["name"] as? String {
+            // A file the page made, such as a calendar entry: written to a temporary folder and opened, so
+            // Calendar offers to add it. Only plain names with a known extension are accepted.
+            let name = rawName.replacingOccurrences(of: "/", with: "-")
+            guard name.hasSuffix(".ics"), text.utf8.count < 64_000 else { return }
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+            if (try? text.write(to: url, atomically: true, encoding: .utf8)) != nil {
+                NSWorkspace.shared.open(url)
+            }
         } else if type == "ambient" {
             let nextMode = body["mode"] as? String ?? "idle"
             let nextLabel = body["label"] as? String ?? ""
@@ -537,6 +631,17 @@ final class CmdVNotchController: NSObject, NSApplicationDelegate, WKScriptMessag
         }
     }
     @objc private func quitApp() { NSApp.terminate(nil) }
+}
+
+// A link with target="_blank" asks for a new window, which the panel does not have: it opens in the default browser.
+extension CmdVNotchController: WKUIDelegate {
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                 for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if let url = navigationAction.request.url, let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" {
+            NSWorkspace.shared.open(url)
+        }
+        return nil
+    }
 }
 
 let app = NSApplication.shared

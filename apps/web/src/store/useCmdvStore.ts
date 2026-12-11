@@ -1,17 +1,23 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { requestConsolidation, requestReflexStream, requestVisionAnalyze } from '@/brain/api'
+import { requestConsolidation, requestReflexStream, requestVisionAnalyze, type ReflexStreamResult } from '@/brain/api'
 import { vault } from '@/core/airlock'
+import { buildDeterministicConsolidation } from '@/core/consolidate'
 import { buildBenchDigest, computeBenchesFingerprint, pairKeyOf } from '@/core/digest'
-import { applySingleBenchPatch, fuseBenches, splitStateByPrefix } from '@/core/merge'
+import { clearClipOwners, guardFirstPass, keepPlanItems, setClipOwner } from '@/core/facts'
+import { applySingleBenchPatch, fuseBenches, splitStateByPrefix, type MergeDiffResult } from '@/core/merge'
 import { bakeLiveState, extractStatementNames, namespacePatch } from '@/core/namespace'
 import { parseClip } from '@/core/parse'
+import { applyReading } from '@/core/reading'
 import { buildSeedProgram } from '@/core/seed'
 import type {
   BenchId,
   BenchRecord,
   ClipId,
   ConsolidationProposal,
+  ConsolidationVerdict,
   EntitySpan,
+  LineOrigin,
+  ParsedClip,
   UndoEntry,
 } from '@/core/types'
 import { cmdvJsonSchema } from '@/lang/library'
@@ -47,27 +53,92 @@ export function getBenchTouchedVars(benchId: BenchId): string[] {
   return Array.from(touchedVarsMap.get(benchId) ?? [])
 }
 
-function shouldCreateNewBench(active: BenchRecord | null, newClipKind: string, rawText: string, forceNew?: boolean, source?: ClipPayload['source']): boolean {
+/**
+ * A bench drawn again by the rules, from a new reading or with no reading at all. Ticked steps stay ticked, and
+ * a statement that did not change keeps where it came from.
+ */
+function reseedBench(current: BenchRecord, reseed: { program: string; digest: BenchRecord['digest'] }, spans: EntitySpan[]): BenchRecord {
+  const program = keepPlanItems(reseed.program, getBenchLiveState(current.id))
+  const idOf = (line: string) => line.match(/^\s*(\$?[A-Za-z_]\w*)\s*=/)?.[1]
+  const before = new Map(current.program.split('\n').map((line) => [idOf(line), line]))
+  const lineOrigins: Record<string, LineOrigin> = {}
+  const changed: string[] = []
+  for (const line of program.split('\n')) {
+    const id = idOf(line)
+    if (!id) continue
+    const same = before.get(id) === line
+    lineOrigins[id] = same ? (current.lineOrigins[id] ?? 'seed') : 'reflex'
+    if (!same) changed.push(id)
+  }
+  return { ...current, program, lineOrigins, digest: reseed.digest, spans, changedStatements: changed }
+}
+
+/**
+ * What the model answered, applied to a bench. The model's patch is tried first; when it is empty or
+ * does not hold, the same change worked out by rule is tried. Null when neither changes the bench.
+ */
+function applyReflex(
+  target: BenchRecord,
+  res: ReflexStreamResult,
+  firstPass: boolean,
+): { result: MergeDiffResult; brain: ReflexStreamResult['brain'] } | null {
+  const attempt = (raw: string): MergeDiffResult | null => {
+    if (!raw.trim()) return null
+    let patch = namespacePatch(raw, target.id, extractStatementNames(target.program))
+    if (firstPass) patch = guardFirstPass(patch, target.id, target.program)
+    patch = keepPlanItems(patch, getBenchLiveState(target.id))
+    if (!patch.trim()) return null
+    const out = applySingleBenchPatch(target.program, target.lineOrigins, patch, 'reflex', cmdvJsonSchema, getBenchTouchedVars(target.id))
+    return out.ok ? out.result : null
+  }
+  const fromModel = attempt(res.patch)
+  if (fromModel) return { result: fromModel, brain: res.brain }
+  const byRule = res.fallbackPatch && res.fallbackPatch !== res.patch ? attempt(res.fallbackPatch) : null
+  return byRule ? { result: byRule, brain: 'local-fallback' } : null
+}
+
+const BILLING_WORDS_RE = /\b(?:usd|eur|gbp|dollars?|euros?|discount|% off|rate|vat|tax|invoice|bill)\b|\d\s*%/i
+
+function shouldCreateNewBench(active: BenchRecord | null, parsed: ParsedClip, rawText: string, forceNew?: boolean, source?: ClipPayload['source']): boolean {
+  const newClipKind: string = parsed.kind
   if (!active || forceNew) return true
   if (source === 'voice') return false
+  const onto = active.digest.kind
   // Explicit follow-up clues patch the active bench:
   // 1. Standalone JWT pasted onto an Airlock bench
-  if (active.digest.kind === 'airlock' && newClipKind === 'airlock' && !/\bcurl\b/i.test(rawText)) {
+  if (onto === 'airlock' && newClipKind === 'airlock' && !/\bcurl\b/i.test(rawText)) {
     return false
   }
-  // 2. Short email/client follow-up pasted onto an active issue or timesheet bench
-  if ((active.digest.kind === 'issue' || active.digest.kind === 'timesheet') && newClipKind === 'email') {
+  // 2. A reply about the invoice itself ("bill in USD, 10% off") changes that invoice
+  if ((onto === 'timesheet' || onto === 'costs') && (newClipKind === 'email' || newClipKind === 'notes' || newClipKind === 'text') && rawText.length < 600 && BILLING_WORDS_RE.test(rawText)) {
     return false
   }
-  if (active.digest.kind === 'issue' && newClipKind === 'issue' && /\b(?:also|update|moved|now|instead|add)\b/i.test(rawText)) {
-    return false
-  }
-  if (active.digest.kind === 'issue' && newClipKind === 'log') {
+  // 3. A short update to the task on screen. It says so ("also", "moved", "instead"), it carries a change to
+  // that task (another issue of the same repo by its number alone, a new date, a new budget), and it does not
+  // name another repo. Any other text is a paste of its own, even when it mentions an update or a client.
+  const carriesChange = /(?:^|[\s(])#\d{1,6}\b/.test(rawText) || parsed.deadlines.length > 0 || parsed.budgets.length > 0
+  if (
+    onto === 'issue' &&
+    active.program.includes('Query("github_issue"') &&
+    (newClipKind === 'issue' || newClipKind === 'email' || newClipKind === 'text') &&
+    rawText.length < 280 &&
+    carriesChange &&
+    /\b(?:also|update[ds]?|moved|instead|add|adds|changed|extended|pushed)\b|\bnow\s*$|\bnow[.,;]/i.test(rawText) &&
+    !/[\w.-]+\/[\w.-]+#\d+|github\.com\//i.test(rawText)
+  ) {
     return false
   }
   // Distinct primary artifacts (e.g., pasting a Timesheet when an Issue is open, or Airlock when Timesheet is open)
   // open as a new bench on the Tape so Idle Haiku can spot cross-bench links!
   return true
+}
+
+/** What is said when a pasted file cannot be read: what it is, and what to paste instead. */
+export function unreadFileNotice(name: string, type: string): string {
+  const ext = name.includes('.') ? name.split('.').pop()!.toUpperCase() : ''
+  const what = ext === 'PDF' || /pdf/i.test(type) ? 'a PDF' : ext ? `a ${ext} file` : 'a file'
+  const short = name.length > 40 ? `${name.slice(0, 37)}…` : name
+  return `“${short}” is ${what}. ⌘V reads text and pictures: copy the words from it, or paste a screenshot.`
 }
 
 export interface MorphFlash {
@@ -117,8 +188,10 @@ export function useCmdvStore() {
   const pointerDownRef = useRef(false)
   const pendingCommitsRef = useRef<Array<() => void>>([])
 
-  const showToast = useCallback((msg: string, ms = 2800) => {
+  const [toastTone, setToastTone] = useState<'ok' | 'warn'>('ok')
+  const showToast = useCallback((msg: string, ms = 2800, tone: 'ok' | 'warn' = 'ok') => {
     setToast(msg)
+    setToastTone(tone)
     window.setTimeout(() => {
       setToast((curr) => (curr === msg ? null : curr))
     }, ms)
@@ -167,7 +240,9 @@ export function useCmdvStore() {
       idleTimerRef.current = null
     }
     const visible = benchesRef.current.filter((b) => !b.archived)
-    if (visible.length === 0) {
+    // The idle pass looks for pastes that belong together. With one bench there is nothing to compare:
+    // asked anyway, it only restated what the tiles already show ("4h left of the 4h budget").
+    if (visible.length < 2) {
       setConsolidatorStatus('idle')
       return
     }
@@ -212,17 +287,31 @@ export function useCmdvStore() {
       for (const b of snapBenches) snapRevs[b.id] = b.rev
 
       try {
-        const res = await requestConsolidation({
-          focus: focusedIdRef.current ?? snapBenches[0].id,
-          dismissed: Array.from(dismissedPairsRef.current),
-          benches: snapBenches.slice(0, 5).map(buildBenchDigest),
-          signal: ctrl.signal,
-        })
+        const focus = focusedIdRef.current ?? snapBenches[0].id
+        const dismissed = Array.from(dismissedPairsRef.current)
+        const startedAt = performance.now()
+        // The pair a rule can merge exactly (a task and a timesheet of the same project) is found here, offline.
+        const local = buildDeterministicConsolidation({ v: 1, device: '', focus, dismissed, benches: snapBenches.slice(0, 5).map(buildBenchDigest) })
+        let res: { verdict: ConsolidationVerdict; latencyMs: number }
+        if (local.verdict === 'merge') {
+          res = { verdict: local, latencyMs: Math.max(1, Math.round(performance.now() - startedAt)) }
+        } else {
+          // Only pastes a model has already read go out. A table, a schedule or a palette that the rules drew alone
+          // stays in this browser: its footer says no model was needed, and a background pass must not change that.
+          const sendable = snapBenches.filter((b) => b.telemetry.pass !== 'rules').slice(0, 5)
+          if (sendable.length < 2) {
+            setConsolidatorStatus('idle')
+            return
+          }
+          res = await requestConsolidation({ focus, dismissed, benches: sendable.map(buildBenchDigest), signal: ctrl.signal })
+        }
         if (ctrl.signal.aborted) return
         failuresRef.current = 0
 
         const v = res.verdict
-        if (v.verdict === 'none' || v.confidence !== 'high' || !v.patch.trim()) {
+        // The idle pass only looks for pastes that belong together. It does not rewrite a bench on its own:
+        // a note it adds under a tile can only restate what the tiles already show.
+        if (v.verdict !== 'merge' || v.confidence !== 'high' || !v.patch.trim()) {
           setConsolidatorStatus('idle')
           return
         }
@@ -266,54 +355,6 @@ export function useCmdvStore() {
             receivedAt: Date.now(),
           })
           setConsolidatorStatus('holding')
-        } else if (v.verdict === 'refine' && v.a) {
-          const target = currentVisible.find((b) => b.id === v.a)
-          if (!target || target.refined || target.rev !== snapRevs[target.id]) {
-            setConsolidatorStatus('idle')
-            return
-          }
-          const patched = applySingleBenchPatch(
-            target.program,
-            target.lineOrigins,
-            v.patch,
-            'haiku',
-            cmdvJsonSchema,
-            getBenchTouchedVars(target.id),
-          )
-          if (!patched.ok) {
-            setConsolidatorStatus('idle')
-            return
-          }
-          // Non-structural refine writes quietly into existing gist/note slots
-          scheduleCommit(() => {
-            setBenches((prev) =>
-              prev.map((b) =>
-                b.id === target.id
-                  ? {
-                      ...b,
-                      program: patched.result.program,
-                      rev: b.rev + 1,
-                      origin: 'haiku',
-                      refined: true,
-                      lineOrigins: patched.result.lineOrigins,
-                      changedStatements: [...patched.result.added, ...patched.result.updated],
-                      telemetry: {
-                        ...b.telemetry,
-                        brain: 'haiku',
-                        statements: Object.keys(patched.result.lineOrigins).length,
-                        added: patched.result.added.length,
-                        updated: patched.result.updated.length,
-                        kept: patched.result.kept,
-                      },
-                    }
-                  : b,
-              ),
-            )
-            // Pre-insert post-refine fingerprint so Haiku never re-triggers on its own output
-            const nextList = benchesRef.current.map((b) => (b.id === target.id ? { ...b, rev: b.rev + 1 } : b))
-            askedFingerprintsRef.current.add(computeBenchesFingerprint(nextList))
-            setConsolidatorStatus('idle')
-          })
         } else {
           setConsolidatorStatus('idle')
         }
@@ -340,9 +381,27 @@ export function useCmdvStore() {
     armConsolidator()
   }, [benches, armConsolidator])
 
+  // Real time from the paste to the frame that shows the bench, measured rather than assumed.
+  const measureFirstPaint = useCallback((benchId: BenchId, t0: number) => {
+    if (typeof requestAnimationFrame !== 'function') return
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        const paintMs = Math.max(1, Math.round(performance.now() - t0))
+        setBenches((prev) =>
+          prev.map((b) => (b.id === benchId ? { ...b, telemetry: { ...b.telemetry, paintMs } } : b)),
+        )
+      })
+    })
+  }, [])
+
   // ---- Handle Paste (`⌘V` / `⌘⇧V` / Showcase click) --------------------------------------------
   const handlePaste = useCallback(
     (payload: ClipPayload) => {
+      // A file that is neither text nor a picture: say so, instead of the screen not reacting at all.
+      if (payload.file) {
+        showToast(unreadFileNotice(payload.file.name, payload.file.type), 6000, 'warn')
+        return
+      }
       const text = payload.text.trim()
       if (!text) return
       lastUserActivityRef.current = Date.now()
@@ -390,6 +449,9 @@ export function useCmdvStore() {
             dataMs: null,
             composedMs: null,
             brain: 'seed',
+            pass: 'asked',
+            model: '',
+            did: '',
             statements: Object.keys(seed.lineOrigins).length,
             added: Object.keys(seed.lineOrigins).length,
             updated: 0,
@@ -398,8 +460,10 @@ export function useCmdvStore() {
             secretsSent: 0,
           },
         }
+        setClipOwner(clipId, benchId)
         setBenches((prev) => [...prev, newBench])
         setFocusedId(benchId)
+        measureFirstPaint(benchId, t0)
 
         reflexAbortRef.current?.abort()
         const ctrl = new AbortController()
@@ -448,6 +512,9 @@ export function useCmdvStore() {
                             ...b.telemetry,
                             composedMs: res.latencyMs,
                             brain: res.brain === 'local-fallback' ? 'seed' : 'haiku',
+                            pass: res.brain === 'local-fallback' ? 'none' : 'model',
+                            model: res.brain === 'local-fallback' ? '' : 'Claude Haiku',
+                            did: 'read',
                             statements: Object.keys(patched.result.lineOrigins).length,
                             added: patched.result.added.length,
                             updated: patched.result.updated.length,
@@ -458,19 +525,19 @@ export function useCmdvStore() {
                   ),
                 )
               } else {
-                setBenches((prev) => prev.map((b) => (b.id === benchId ? { ...b, phase: 'settled' } : b)))
+                setBenches((prev) => prev.map((b) => (b.id === benchId ? { ...b, phase: 'settled', telemetry: { ...b.telemetry, pass: 'none' } } : b)))
               }
             })
           })
           .catch(() => {
             if (ctrl.signal.aborted) return
-            setBenches((prev) => prev.map((b) => (b.id === benchId ? { ...b, phase: 'settled' } : b)))
+            setBenches((prev) => prev.map((b) => (b.id === benchId ? { ...b, phase: 'settled', telemetry: { ...b.telemetry, pass: 'none' } } : b)))
           })
         return
       }
 
       const active = benchesRef.current.find((b) => b.id === focusedIdRef.current && !b.archived) ?? null
-      const createNew = shouldCreateNewBench(active, clip.parsed.kind, text, payload.forceNew, payload.source)
+      const createNew = shouldCreateNewBench(active, clip.parsed, text, payload.forceNew, payload.source)
 
       // Trigger the 300ms raw-text entity-underline morph
       const flashId = `mf_${Date.now()}`
@@ -513,6 +580,9 @@ export function useCmdvStore() {
             dataMs: null,
             composedMs: null,
             brain: 'seed',
+            pass: seed.complete ? 'rules' : 'asked',
+            model: '',
+            did: '',
             statements: Object.keys(seed.lineOrigins).length,
             added: Object.keys(seed.lineOrigins).length,
             updated: 0,
@@ -521,6 +591,9 @@ export function useCmdvStore() {
             secretsSent: 0,
           },
         }
+
+        setClipOwner(clipId, benchId)
+        measureFirstPaint(benchId, t0)
 
         // Keep max 5 active benches (auto-archive oldest if 6th arrives)
         setBenches((prev) => {
@@ -533,6 +606,15 @@ export function useCmdvStore() {
           return next
         })
         setFocusedId(benchId)
+
+        // A bench that is all arithmetic is finished the moment it is drawn: a model could only add guesses.
+        if (seed.complete) {
+          scheduleCommit(() => {
+            setBenches((prev) => prev.map((b) => (b.id === benchId ? { ...b, phase: 'settled' } : b)))
+            armConsolidator()
+          })
+          return
+        }
 
         // Fire fast reflex brain in parallel while seed is already painted on screen!
         reflexAbortRef.current?.abort()
@@ -552,73 +634,74 @@ export function useCmdvStore() {
           .then((res) => {
             if (ctrl.signal.aborted) return
             const composedMs = Math.round(performance.now() - reflexStart)
-            const target = benchesRef.current.find((b) => b.id === benchId)
-            if (!target) return
+            const current = benchesRef.current.find((b) => b.id === benchId)
+            if (!current) return
 
-            if (!res.patch.trim()) {
-              scheduleCommit(() => {
-                setBenches((prev) =>
-                  prev.map((b) =>
-                    b.id === benchId
-                      ? { ...b, phase: 'settled', telemetry: { ...b.telemetry, composedMs, brain: res.brain === 'local-fallback' ? 'seed' : res.brain } }
-                      : b,
-                  ),
-                )
-                armConsolidator()
-              })
-              return
+            // A model has read the text. Its reading is checked against the pasted words, folded into the clip,
+            // and the bench is built again by the same rules: the tiles are still made here, from what was pasted.
+            let target = current
+            const read = res.reading ? applyReading(clip, res.reading) : null
+            if (read) {
+              vault.putClip(read)
+              target = reseedBench(current, buildSeedProgram(benchId, read), read.parsed.spans)
+            } else if (current.program.includes('"pending")')) {
+              // No reading came back: the places kept for it are drawn by the rules instead of staying empty.
+              target = reseedBench(current, buildSeedProgram(benchId, clip, { unread: true }), current.spans)
             }
-
-            const namespaced = namespacePatch(res.patch, benchId, extractStatementNames(target.program))
-            const patched = applySingleBenchPatch(
-              target.program,
-              target.lineOrigins,
-              namespaced,
-              'reflex',
-              cmdvJsonSchema,
-              getBenchTouchedVars(benchId),
-            )
+            const applied = applyReflex(target, res, true)
+            const composed = applied && applied.brain !== 'local-fallback' ? applied.brain : null
+            const final = applied ? applied.result : null
+            // A model that answered and found nothing to change has still done its job: the bench is as it should be.
+            const checked = !read && !composed && Boolean(res.model) && res.brain !== 'local-fallback'
+            const byModel = Boolean(read) || Boolean(composed) || checked
 
             scheduleCommit(() => {
-              if (patched.ok) {
-                setBenches((prev) =>
-                  prev.map((b) =>
-                    b.id === benchId
-                      ? {
-                          ...b,
-                          program: patched.result.program,
-                          rev: b.rev + 1,
-                          origin: 'reflex',
-                          phase: 'settled',
-                          lineOrigins: patched.result.lineOrigins,
-                          changedStatements: [...patched.result.added, ...patched.result.updated],
-                          telemetry: {
-                            ...b.telemetry,
-                            composedMs,
-                            brain: res.brain === 'local-fallback' ? 'seed' : res.brain,
-                            statements: Object.keys(patched.result.lineOrigins).length,
-                            added: patched.result.added.length,
-                            updated: patched.result.updated.length,
-                            kept: patched.result.kept,
-                          },
-                        }
-                      : b,
-                  ),
-                )
-              } else {
-                setBenches((prev) =>
-                  prev.map((b) =>
-                    b.id === benchId ? { ...b, phase: 'settled', telemetry: { ...b.telemetry, composedMs } } : b,
-                  ),
-                )
-              }
+              setBenches((prev) =>
+                prev.map((b) =>
+                  b.id === benchId
+                    ? {
+                        ...b,
+                        program: final?.program ?? target.program,
+                        rev: final || target !== current ? b.rev + 1 : b.rev,
+                        origin: final || read ? 'reflex' : b.origin,
+                        phase: 'settled',
+                        digest: target.digest,
+                        spans: target.spans,
+                        lineOrigins: final?.lineOrigins ?? target.lineOrigins,
+                        changedStatements: final ? [...(target !== current ? target.changedStatements : []), ...final.added, ...final.updated] : target.changedStatements,
+                        telemetry: {
+                          ...b.telemetry,
+                          composedMs,
+                          brain: composed ?? 'seed',
+                          pass: byModel ? 'model' : 'none',
+                          model: read ? res.readModel : composed || checked ? res.model : '',
+                          did: read ? 'read' : composed ? 'composed' : checked ? 'checked' : '',
+                          statements: Object.keys(final?.lineOrigins ?? target.lineOrigins).length,
+                          added: final?.added.length ?? 0,
+                          updated: final?.updated.length ?? (read ? target.changedStatements.length : 0),
+                          kept: final?.kept ?? 0,
+                        },
+                      }
+                    : b,
+                ),
+              )
               armConsolidator()
             })
           })
           .catch(() => {
-            if (ctrl.signal.aborted) return
-            setBenches((prev) => prev.map((b) => (b.id === benchId ? { ...b, phase: 'settled' } : b)))
-            armConsolidator()
+            // A newer paste cancels this request, or the server cannot be reached: the bench keeps what the rules drew,
+            // and a place kept for a reading that will not come is drawn by the rules too.
+            const unread = ctrl.signal.aborted ? null : buildSeedProgram(benchId, clip, { unread: true })
+            setBenches((prev) =>
+              prev.map((b) => {
+                if (b.id !== benchId) return b
+                const redrawn = unread && b.program.includes('"pending")') ? reseedBench(b, unread, b.spans) : null
+                return redrawn
+                  ? { ...redrawn, rev: b.rev + 1, phase: 'settled', telemetry: { ...b.telemetry, pass: 'none' } }
+                  : { ...b, phase: 'settled', telemetry: { ...b.telemetry, pass: 'none' } }
+              }),
+            )
+            if (!ctrl.signal.aborted) armConsolidator()
           })
 
         if (visibleCount >= 1) {
@@ -634,6 +717,7 @@ export function useCmdvStore() {
         const nextClipIds = [...active.clipIds, clipId]
         const mergedSecretsSealed = active.telemetry.secretsSealed + clip.parsed.secrets.length
 
+        setClipOwner(clipId, benchId)
         setBenches((prev) =>
           prev.map((b) =>
             b.id === benchId
@@ -666,23 +750,12 @@ export function useCmdvStore() {
             if (ctrl.signal.aborted) return
             const composedMs = Math.round(performance.now() - reflexStart)
             const current = benchesRef.current.find((b) => b.id === benchId)
-            if (!current || !res.patch.trim()) {
-              setBenches((prev) => prev.map((b) => (b.id === benchId ? { ...b, phase: 'settled' } : b)))
-              return
-            }
-
-            const namespaced = namespacePatch(res.patch, benchId, extractStatementNames(current.program))
-            const patched = applySingleBenchPatch(
-              current.program,
-              current.lineOrigins,
-              namespaced,
-              'reflex',
-              cmdvJsonSchema,
-              getBenchTouchedVars(benchId),
-            )
+            if (!current) return
+            const applied = applyReflex(current, res, false)
 
             scheduleCommit(() => {
-              if (patched.ok) {
+              if (applied) {
+                const patched = applied
                 setUndoStack((s) =>
                   [
                     ...s.slice(-19),
@@ -715,7 +788,10 @@ export function useCmdvStore() {
                           telemetry: {
                             ...b.telemetry,
                             composedMs,
-                            brain: res.brain === 'local-fallback' ? 'seed' : res.brain,
+                            brain: patched.brain === 'local-fallback' ? 'seed' : patched.brain,
+                            pass: patched.brain === 'local-fallback' ? 'none' : 'model',
+                            model: patched.brain === 'local-fallback' ? '' : res.model,
+                            did: 'composed',
                             statements: Object.keys(patched.result.lineOrigins).length,
                             added: patched.result.added.length,
                             updated: patched.result.updated.length,
@@ -727,19 +803,19 @@ export function useCmdvStore() {
                 )
               } else {
                 setBenches((prev) => prev.map((b) => (b.id === benchId ? { ...b, phase: 'settled' } : b)))
-                showToast('Patch skipped validation — kept live bench intact')
+                showToast('That paste could not be applied. The bench is unchanged.', 2800, 'warn')
               }
               armConsolidator()
             })
           })
           .catch(() => {
-            if (ctrl.signal.aborted) return
+            // A newer paste cancels this request: the bench keeps what it has and stops saying it is composing.
             setBenches((prev) => prev.map((b) => (b.id === benchId ? { ...b, phase: 'settled' } : b)))
-            armConsolidator()
+            if (!ctrl.signal.aborted) armConsolidator()
           })
       }
     },
-    [armConsolidator, scheduleCommit, showToast],
+    [armConsolidator, scheduleCommit, showToast, measureFirstPaint],
   )
 
   // ---- Accept Background Haiku Proposal (↵) -----------------------------------------------------
@@ -763,7 +839,7 @@ export function useCmdvStore() {
     if (!fused.ok) {
       setProposal(null)
       setConsolidatorStatus('idle')
-      showToast('Merge aborted: live state invariant check failed')
+      showToast('These two could not be merged. Nothing changed.')
       return
     }
 
@@ -800,6 +876,9 @@ export function useCmdvStore() {
         dataMs: curA.telemetry.dataMs ?? curB.telemetry.dataMs,
         composedMs: prop.latencyMs,
         brain: 'merge',
+        pass: 'model',
+        model: '',
+        did: 'composed',
         statements: Object.keys(fused.result.lineOrigins).length,
         added: fused.result.added.length,
         updated: fused.result.updated.length,
@@ -831,7 +910,7 @@ export function useCmdvStore() {
     setFocusedId(newId)
     setProposal(null)
     setConsolidatorStatus('idle')
-    showToast(`merged ${String(curA.index).padStart(2, '0')}+${String(curB.index).padStart(2, '0')} · haiku ${prop.latencyMs}ms · ⌘Z undo`, 4500)
+    showToast('Merged into one bench. Undo with ⌘Z.', 4500)
   }, [proposal, showToast])
 
   const dismissProposal = useCallback(() => {
@@ -870,7 +949,7 @@ export function useCmdvStore() {
           }),
       )
       setFocusedId(entry.focusedBefore ?? idA)
-      showToast('Merge undone · live edits preserved')
+      showToast('Merge undone. Your edits are kept.')
     } else if (entry.t === 'patch') {
       setBenches((prev) =>
         prev.map((b) =>
@@ -886,13 +965,13 @@ export function useCmdvStore() {
             : b,
         ),
       )
-      showToast('Patch undone')
+      showToast('Change undone.')
     } else if (entry.t === 'close') {
       setBenches((prev) =>
         prev.map((b) => (b.id === entry.bench.id ? { ...b, archived: false } : b)),
       )
       setFocusedId(entry.bench.id)
-      showToast('Bench restored')
+      showToast('Bench restored.')
     }
   }, [undoStack, showToast])
 
@@ -920,7 +999,7 @@ export function useCmdvStore() {
         .map((b) => (b.id === idA || b.id === idB ? { ...b, archived: false, epoch: b.epoch + 1 } : b)),
     )
     setFocusedId(idA)
-    showToast('Reverted merged bench safely')
+    showToast('The merge did not hold. Both benches are back.')
   }, [showToast])
 
   const recordDataLatency = useCallback((benchId: BenchId, ms: number) => {
@@ -945,6 +1024,7 @@ export function useCmdvStore() {
     dismissedPairsRef.current.clear()
     liveStateMap.clear()
     touchedVarsMap.clear()
+    clearClipOwners()
     vault.clear()
   }, [])
 
@@ -995,6 +1075,7 @@ export function useCmdvStore() {
     consolidatorStatus,
     morphFlash,
     toast,
+    toastTone,
     undoDepth: undoStack.length,
     handlePaste,
     acceptProposal,

@@ -1,4 +1,6 @@
 import { decodeJwtFromVault, vault } from '@/core/airlock'
+import { cronRuns } from '@/core/cron'
+import { frameRows, paletteRows } from '@/core/seed'
 import type { ClipId } from '@/core/types'
 
 export interface ToolProviderCallbacks {
@@ -38,12 +40,16 @@ export function createScopedToolProvider(
           sums: clip.parsed.table.numericSums,
         }
       }
-      if (clip.parsed.colors.length >= 2) {
-        return {
-          rows: clip.parsed.colors.map((hex, i) => ({ token: `--c${i + 1}`, hex })),
-        }
-      }
+      if (clip.parsed.stackFrames.length > 0) return { rows: frameRows(clip.parsed) }
+      if (clip.parsed.palette.length >= 2) return { rows: paletteRows(clip.parsed) }
       return { rows: [], text: clip.redactedText }
+    },
+
+    // When a schedule runs next. Worked out in the browser, so it stays right as the minutes pass.
+    cron_next: async (args) => {
+      const expr = typeof args.expr === 'string' ? args.expr : ''
+      const count = typeof args.count === 'number' && args.count > 0 ? Math.min(12, Math.round(args.count)) : 5
+      return cronRuns(expr, count)
     },
 
     jwt_decode: async (args) => {
@@ -70,10 +76,11 @@ export function createScopedToolProvider(
         // Fallback below
       }
       markData()
+      // The server could not be reached: the number is all that is known, and the link is not checked.
       return {
-        title: `${repo}#${number}`,
+        title: `#${number}`,
         state: 'open',
-        labels: ['issue'],
+        labels: [],
         url: `https://github.com/${repo}/issues/${number}`,
       }
     },

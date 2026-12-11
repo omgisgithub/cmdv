@@ -1,8 +1,8 @@
 {
-  "name": "⌘V — Clipboard to UI",
+  "name": "⌘V. Paste anything.",
   "short_name": "⌘V",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#0B0B0C",
-  "theme_color": "#0B0B0C"
+  "background_color": "#FFFFFF",
+  "theme_color": "#FFFFFF"
 }

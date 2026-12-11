@@ -1,4 +1,6 @@
+import type { Reading } from '@/core/reading'
 import type { BenchDigest, ConsolidationVerdict, ParsedClip } from '@/core/types'
+import { buildConsolidateBody, buildReflexBody, dropMaskedStatements } from './outbound'
 
 let cachedDeviceId: string | null = null
 export function getDeviceId(): string {
@@ -29,7 +31,15 @@ export function prewarmApi(): void {
 
 export interface ReflexStreamResult {
   patch: string
+  /** The same change worked out by rule on the server, for when the model's patch is empty or does not hold. */
+  fallbackPatch: string
   brain: 'cerebras' | 'groq' | 'haiku' | 'local-fallback'
+  /** The model that wrote `patch`, when one did. */
+  model: string
+  /** What a model read in a pasted text, unchecked: the browser checks it against the pasted words. */
+  reading: Reading | null
+  /** The model that read it. */
+  readModel: string
   ttftMs: number
   totalMs: number
 }
@@ -50,21 +60,8 @@ export async function requestReflexStream(opts: {
       'Content-Type': 'application/json',
       'X-Device-Id': getDeviceId(),
     },
-    body: JSON.stringify({
-      benchId: opts.benchId,
-      clipId: opts.clipId,
-      mode: opts.mode,
-      redactedText: opts.redactedText,
-      currentProgram: opts.currentProgram,
-      parsed: {
-        kind: opts.parsed.kind,
-        issues: opts.parsed.issues,
-        deadlines: opts.parsed.deadlines,
-        budgets: opts.parsed.budgets,
-        secrets: opts.parsed.secrets,
-        facts: opts.parsed.facts,
-      },
-    }),
+    // The outbound copy passes the last net (./outbound): what the airlock did not recognise is masked here.
+    body: JSON.stringify(buildReflexBody(opts)),
     signal: opts.signal,
   })
 
@@ -100,8 +97,12 @@ export async function requestReflexStream(opts: {
             opts.onDelta?.(accum, String(data.brain ?? 'cerebras'))
           } else if (currentEvent === 'done') {
             finalResult = {
-              patch: String(data.patch ?? accum),
+              patch: dropMaskedStatements(String(data.patch ?? accum)),
+              fallbackPatch: dropMaskedStatements(String(data.fallbackPatch ?? '')),
               brain: (data.brain as ReflexStreamResult['brain']) ?? 'cerebras',
+              model: typeof data.model === 'string' ? data.model : '',
+              reading: data.reading && typeof data.reading === 'object' ? (data.reading as Reading) : null,
+              readModel: typeof data.readModel === 'string' ? data.readModel : '',
               ttftMs: Number(data.ttftMs ?? 0),
               totalMs: Number(data.totalMs ?? 0),
             }
@@ -115,8 +116,12 @@ export async function requestReflexStream(opts: {
 
   return (
     finalResult ?? {
-      patch: accum,
+      patch: dropMaskedStatements(accum),
+      fallbackPatch: '',
       brain: 'local-fallback',
+      model: '',
+      reading: null,
+      readModel: '',
       ttftMs: 0,
       totalMs: 0,
     }
@@ -178,13 +183,7 @@ export async function requestConsolidation(opts: {
       'Content-Type': 'application/json',
       'X-Device-Id': getDeviceId(),
     },
-    body: JSON.stringify({
-      v: 1,
-      device: getDeviceId(),
-      focus: opts.focus,
-      dismissed: opts.dismissed,
-      benches: opts.benches,
-    }),
+    body: JSON.stringify(buildConsolidateBody({ device: getDeviceId(), focus: opts.focus, dismissed: opts.dismissed, benches: opts.benches })),
     signal: opts.signal,
   })
   if (!res.ok) throw new Error(`Consolidate HTTP ${res.status}`)

@@ -9,7 +9,7 @@ export const cmdvLibrary = createLibrary({
   actions: [CopyLocalAction, CopyTextAction],
   componentGroups: [
     { name: 'Layout', components: ['Bench', 'Stack', 'Tile'] },
-    { name: 'Read', components: ['Text', 'Stat', 'Source', 'Table', 'Col', 'Bars', 'Code', 'Photo'] },
+    { name: 'Read', components: ['Text', 'Stat', 'Source', 'Table', 'Col', 'Bars', 'Swatches', 'Code', 'Photo'] },
     { name: 'Live', components: ['Clock', 'Timer', 'Meter'] },
     { name: 'Write', components: ['Checklist', 'Slider', 'Button'] },
     { name: 'Airlock', components: ['Secret'] },

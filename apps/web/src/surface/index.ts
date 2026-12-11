@@ -1,4 +1,15 @@
-import type { ClipboardSurface, ImageAttachment, NotchAmbientState } from './types'
+import type { ClipboardSurface, ImageAttachment, NotchAmbientState, UnreadFile } from './types'
+
+/** Files whose bytes are text: their content is pasted, not their name. */
+const TEXT_FILE_RE = /\.(?:txt|md|markdown|csv|tsv|json|log|ya?ml|toml|ini|env|xml|html?|css|js|mjs|cjs|ts|tsx|jsx|py|rb|go|rs|java|kt|swift|sh|sql|ics|vcf)$/i
+
+export function isTextFile(file: { name: string; type: string }): boolean {
+  return TEXT_FILE_RE.test(file.name) || file.type.startsWith('text/') || /json|xml|javascript|yaml|csv/.test(file.type)
+}
+
+function unread(file: File): UnreadFile {
+  return { name: file.name || 'file', type: file.type, size: file.size }
+}
 
 function readHashClip(): string | null {
   if (typeof window === 'undefined') return null
@@ -109,6 +120,23 @@ function createWebAndNotchSurface(): ClipboardSurface {
 
         const text = dt.getData('text/plain')
         const html = dt.getData('text/html') || undefined
+
+        // A file copied in the Finder: the clipboard holds the file, and as text at most its name.
+        // A text file is read; any other file is named back on screen instead of nothing happening.
+        const file = Array.from(dt.files ?? []).find((f) => !f.type.startsWith('image/'))
+        if (file && (!text.trim() || file.name.endsWith(text.trim().split(/[\\/]/).pop() ?? '\0'))) {
+          e.preventDefault()
+          if (isTextFile(file)) {
+            void file.text().then((content) => {
+              if (content.trim()) cb({ text: content, at: Date.now(), source: 'paste', forceNew: true })
+              else cb({ text: '', file: unread(file), at: Date.now(), source: 'paste' })
+            })
+          } else {
+            cb({ text: '', file: unread(file), at: Date.now(), source: 'paste' })
+          }
+          return
+        }
+
         if (!text.trim()) return
         e.preventDefault()
         cb({ text, html, at: Date.now(), source: 'paste' })
@@ -134,11 +162,12 @@ function createWebAndNotchSurface(): ClipboardSurface {
           })
           return
         }
-        const textFile = files.find((f) => /\.(txt|md|csv|tsv|json|log)$/i.test(f.name) || f.type.startsWith('text/'))
+        const textFile = files.find((f) => isTextFile(f))
         if (textFile) {
           e.preventDefault()
           void textFile.text().then((text) => {
             if (text.trim()) cb({ text, at: Date.now(), source: 'drop', forceNew: true })
+            else cb({ text: '', file: unread(textFile), at: Date.now(), source: 'drop' })
           })
           return
         }
@@ -146,6 +175,11 @@ function createWebAndNotchSurface(): ClipboardSurface {
         if (droppedText?.trim()) {
           e.preventDefault()
           cb({ text: droppedText, html: dt.getData('text/html') || undefined, at: Date.now(), source: 'drop' })
+          return
+        }
+        if (files[0]) {
+          e.preventDefault()
+          cb({ text: '', file: unread(files[0]), at: Date.now(), source: 'drop' })
         }
       }
 
@@ -156,10 +190,21 @@ function createWebAndNotchSurface(): ClipboardSurface {
 
       // Expose clean native macOS Notch injection hooks
       const win = window as unknown as {
-        __cmdvInjectClip?: (payload: { text?: string; html?: string; imageDataUrl?: string; mediaType?: string; fileName?: string; forceNew?: boolean }) => void
+        __cmdvInjectClip?: (payload: {
+          text?: string
+          html?: string
+          imageDataUrl?: string
+          mediaType?: string
+          fileName?: string
+          forceNew?: boolean
+          /** A file the notch could not read as text or a picture. */
+          file?: UnreadFile
+        }) => void
       }
       win.__cmdvInjectClip = (p) => {
-        if (p.imageDataUrl) {
+        if (p.file) {
+          cb({ text: '', file: p.file, at: Date.now(), source: 'notch' })
+        } else if (p.imageDataUrl) {
           const comma = p.imageDataUrl.indexOf(',')
           const base64 = comma >= 0 ? p.imageDataUrl.slice(comma + 1) : p.imageDataUrl
           const mt = (p.mediaType === 'image/png' || p.mediaType === 'image/webp' ? p.mediaType : 'image/jpeg') as ImageAttachment['mediaType']
@@ -205,6 +250,31 @@ function createWebAndNotchSurface(): ClipboardSurface {
     },
     dismiss() {
       getNotchBridge()?.cmdv?.postMessage({ type: 'dismiss' })
+    },
+    openUrl(url: string) {
+      if (!/^https?:\/\//i.test(url)) return
+      // The notch page lives in a web view with no tabs: window.open goes nowhere there. The shell opens it.
+      const bridge = getNotchBridge()
+      if (bridge?.cmdv) {
+        bridge.cmdv.postMessage({ type: 'open', url })
+        return
+      }
+      window.open(url, '_blank', 'noopener,noreferrer')
+    },
+    saveFile(name: string, text: string, type: string) {
+      const bridge = getNotchBridge()
+      if (bridge?.cmdv) {
+        bridge.cmdv.postMessage({ type: 'save', name, text })
+        return
+      }
+      const url = URL.createObjectURL(new Blob([text], { type }))
+      const a = document.createElement('a')
+      a.href = url
+      a.download = name
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      window.setTimeout(() => URL.revokeObjectURL(url), 2000)
     },
     syncAmbient(state: NotchAmbientState) {
       getNotchBridge()?.cmdv?.postMessage({ type: 'ambient', ...state })
